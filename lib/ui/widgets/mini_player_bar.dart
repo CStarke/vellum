@@ -1,0 +1,188 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/utils/title_cleaner.dart';
+import '../../features/player/vellum_audio_handler.dart';
+import '../../state/vellum_providers.dart';
+import '../screens/now_playing_screen.dart';
+import '../theme/vellum_theme.dart';
+import 'book_cover.dart';
+import 'play_pause_button.dart';
+import 'skip_arrow_icon.dart';
+
+class MiniPlayerBar extends ConsumerStatefulWidget {
+  const MiniPlayerBar({super.key});
+
+  @override
+  ConsumerState<MiniPlayerBar> createState() => _MiniPlayerBarState();
+}
+
+class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
+  ProviderSubscription<AsyncValue<ActivePlaybackSnapshot>>? _snapSub;
+  ActivePlaybackSnapshot? _snapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapshot = ref.read(playbackSnapshotProvider).value;
+    // Subscribe manually so Riverpod 3's TickerMode-based watch pausing does
+    // not freeze MiniPlayerBar while covered by NowPlayingScreen.
+    _snapSub = ref.listenManual<AsyncValue<ActivePlaybackSnapshot>>(
+      playbackSnapshotProvider,
+      (_, next) {
+        final value = next.value;
+        if (!mounted || identical(value, _snapshot)) return;
+        setState(() => _snapshot = value);
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _snapSub?.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final snap = _snapshot;
+    final bookDetails = snap?.book;
+    if (snap == null || bookDetails == null) {
+      return const SizedBox.shrink();
+    }
+
+    final backSec = ref.watch(settingsProvider).value?.skipBackSeconds ?? 15;
+    final accent = Theme.of(context).colorScheme.primary;
+    final currentChapter = snap.currentChapter;
+    final chapterLabel = currentChapter == null
+        ? ''
+        : formatChapterBadgeTitle(
+            chapterIndex: snap.currentChapterIndex,
+            rawTitle: currentChapter.title,
+            bookTitle: bookDetails.book.displayTitle,
+            rawAlbum: bookDetails.book.rawAlbum,
+          );
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.45),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Material(
+            color: VellumPalette.surfaceElevated,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: const BorderSide(color: VellumPalette.hairline),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        splashFactory: NoSplash.splashFactory,
+                        overlayColor: const WidgetStatePropertyAll(
+                          Colors.transparent,
+                        ),
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const NowPlayingScreen(),
+                            ),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: BookCover(
+                                  book: bookDetails.book,
+                                  borderRadius: 8,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      bookDetails.book.displayTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: VellumPalette.textPrimary,
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                    if (chapterLabel.isNotEmpty)
+                                      Text(
+                                        chapterLabel,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: VellumPalette.textSecondary,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    SkipArrowButton(
+                      seconds: backSec,
+                      isForward: false,
+                      size: 28,
+                      fontSize: 9,
+                      onTap: () =>
+                          ref.read(audioHandlerProvider).skipBy(-backSec),
+                    ),
+                    PlayPauseButton(
+                      isPlaying: snap.isPlaying,
+                      isLoading: snap.isLoading,
+                      size: 40,
+                      iconSize: 22,
+                      onTap: () {
+                        final handler = ref.read(audioHandlerProvider);
+                        snap.isPlaying ? handler.pause() : handler.play();
+                      },
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                ),
+                LinearProgressIndicator(
+                  value: snap.progressFraction,
+                  minHeight: 2.5,
+                  backgroundColor: VellumPalette.hairline,
+                  valueColor: AlwaysStoppedAnimation<Color>(accent),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
