@@ -94,6 +94,7 @@ class VellumAudioHandler extends BaseAudioHandler {
   final SmartRewindPolicy _smartRewind = SmartRewindPolicy();
   final AndroidAutoLibrary _androidAuto = AndroidAutoLibrary();
   final Map<String, Sink<Map<String, dynamic>>> _childrenSinks = {};
+  String? _publishedQueueSignature;
   SleepTimerController? _sleepTimerController;
   SleepTimerController get _sleepTimer => _sleepTimerController ??=
       SleepTimerController(onExpire: _onSleepTimerExpired);
@@ -323,7 +324,10 @@ class VellumAudioHandler extends BaseAudioHandler {
     await _player.stop();
     _currentBook = null;
     _timeline = null;
+    _publishedQueueSignature = null;
     mediaItem.add(null);
+    queueTitle.add('');
+    queue.add(const []);
     _setSnapshot(const ActivePlaybackSnapshot());
     _publishAudioServiceState();
   }
@@ -585,10 +589,25 @@ class VellumAudioHandler extends BaseAudioHandler {
   Future<void> fastForward() => skipBy(_settings.skipForwardSeconds);
 
   @override
-  Future<void> skipToPrevious() => rewind();
+  Future<void> skipToPrevious() => jumpToPreviousChapter();
 
   @override
-  Future<void> skipToNext() => fastForward();
+  Future<void> skipToNext() => jumpToNextChapter();
+
+  @override
+  Future<void> click([MediaButton button = MediaButton.media]) {
+    switch (button) {
+      case MediaButton.next:
+        return fastForward();
+      case MediaButton.previous:
+        return rewind();
+      case MediaButton.media:
+        return super.click(button);
+    }
+  }
+
+  @override
+  Future<void> skipToQueueItem(int index) => jumpToChapter(index, autoPlay: true);
 
   @override
   Future<List<MediaItem>> getChildren(
@@ -1024,9 +1043,35 @@ class VellumAudioHandler extends BaseAudioHandler {
                 _snapshot.currentChapterIndex)
             .clamp(0, book.chapters.length - 1);
         mediaItem.add(_mediaItemForChapter(book.book, book.chapters[idx]));
+        _publishChapterQueueIfChanged(book);
       }
     }
     _publishAudioServiceState();
+  }
+
+  void _publishChapterQueueIfChanged(BookWithDetails book) {
+    final sig = StringBuffer()
+      ..write(book.book.id)
+      ..write('|')
+      ..write(book.book.displayTitle)
+      ..write('|')
+      ..write(book.book.coverPath ?? '');
+    for (final ch in book.chapters) {
+      sig
+        ..write('|')
+        ..write(ch.id)
+        ..write(':')
+        ..write(ch.title)
+        ..write(':')
+        ..write(ch.durationMs);
+    }
+    final nextSig = sig.toString();
+    if (nextSig == _publishedQueueSignature) return;
+    _publishedQueueSignature = nextSig;
+    queueTitle.add(book.book.displayTitle);
+    queue.add([
+      for (final ch in book.chapters) _mediaItemForChapter(book.book, ch),
+    ]);
   }
 
   MediaItem _mediaItemForChapter(Book book, Chapter ch) {
@@ -1070,8 +1115,12 @@ class VellumAudioHandler extends BaseAudioHandler {
           MediaAction.fastForward,
           MediaAction.skipToPrevious,
           MediaAction.skipToNext,
+          MediaAction.skipToQueueItem,
         },
         androidCompactActionIndices: const [0, 1, 2],
+        queueIndex: snap.book != null && snap.book!.chapters.isNotEmpty
+            ? snap.currentChapterIndex.clamp(0, snap.book!.chapters.length - 1)
+            : null,
         processingState: switch (_player.processingState) {
           ProcessingState.idle => AudioProcessingState.idle,
           ProcessingState.loading => AudioProcessingState.loading,
