@@ -10,7 +10,7 @@ class Id3Parser {
     final raf = await file.open();
     try {
       final fileLen = await raf.length();
-      final header = await readFileSlice(raf, 0, 10);
+      final header = await readFileSlice(raf, 0, 10, fileLength: fileLen);
       var tagEndOffset = 0;
 
       String? title;
@@ -19,12 +19,27 @@ class Id3Parser {
       String? albumArtist;
       String? composer;
       String? narrator;
+      String? seriesName;
+      String? seriesIndex;
       int? trackNumber;
       int? discNumber;
       int durationMs = 0;
       Uint8List? coverBytes;
       String? coverExt;
+      var coverIsFront = false;
       final chapters = <ExtractedChapter>[];
+
+      void applyUserText((String, String)? pair) {
+        if (pair == null) return;
+        applyCustomTag(
+          pair.$1,
+          pair.$2,
+          onNarrator: (v) => narrator ??= v,
+          onAuthor: (v) => albumArtist ??= v,
+          onSeriesName: (v) => seriesName ??= v,
+          onSeriesIndex: (v) => seriesIndex ??= v,
+        );
+      }
 
       if (header.length == 10 &&
           header[0] == 0x49 &&
@@ -33,11 +48,13 @@ class Id3Parser {
         final majorVersion = header[3];
         final flags = header[5];
         final tagSize = decodeSynchsafe32(header, 6);
-        tagEndOffset = 10 + tagSize;
+        final hasFooter = majorVersion >= 4 && (flags & 0x10) != 0;
+        tagEndOffset = 10 + tagSize + (hasFooter ? 10 : 0);
         final safeTagBytes = await readFileSlice(
           raf,
           10,
           tagSize.clamp(0, 32 * 1024 * 1024),
+          fileLength: fileLen,
         );
 
         var body = safeTagBytes;
@@ -57,7 +74,7 @@ class Id3Parser {
         while (pos < body.length) {
           if (majorVersion == 2) {
             if (pos + 6 > body.length || body[pos] == 0) break;
-            final frameId = latin1.decode(body.sublist(pos, pos + 3));
+            final frameId = latin1.decode(Uint8List.sublistView(body, pos, pos + 3));
             final frameSize = (body[pos + 3] << 16) |
                 (body[pos + 4] << 8) |
                 body[pos + 5];
@@ -83,15 +100,7 @@ class Id3Parser {
                 composer ??= _readTextFrame(payload);
                 break;
               case 'TXX':
-                final pair = _readUserTextFrame(payload);
-                if (pair != null) {
-                  final desc = pair.$1.toLowerCase();
-                  if (desc == 'narrator' || desc == 'read by' || desc == 'reader') {
-                    narrator ??= pair.$2;
-                  } else if (desc == 'author') {
-                    albumArtist ??= pair.$2;
-                  }
-                }
+                applyUserText(_readUserTextFrame(payload));
                 break;
               case 'TRK':
                 trackNumber ??= parseLeadingNumber(_readTextFrame(payload));
@@ -104,11 +113,12 @@ class Id3Parser {
                 if (parsed != null && parsed > 0) durationMs = parsed;
                 break;
               case 'PIC':
-                if (coverBytes == null) {
+                if (!coverIsFront) {
                   final pic = _readPicV22(payload);
-                  if (pic != null) {
+                  if (pic != null && (coverBytes == null || pic.$3 == 3)) {
                     coverBytes = pic.$1;
                     coverExt = pic.$2;
+                    coverIsFront = pic.$3 == 3;
                   }
                 }
                 break;
@@ -116,7 +126,7 @@ class Id3Parser {
           } else {
             if (pos + 10 > body.length || body[pos] == 0) break;
             final frameId = latin1.decode(
-              body.sublist(pos, pos + 4),
+              Uint8List.sublistView(body, pos, pos + 4),
               allowInvalid: true,
             );
             final frameSize = majorVersion >= 4
@@ -128,8 +138,15 @@ class Id3Parser {
 
             var payload = Uint8List.sublistView(body, pos, pos + frameSize);
             pos += frameSize;
-            if (majorVersion >= 4 && (frameFlags2 & 0x02) != 0) {
+            if (majorVersion >= 4 &&
+                ((flags & 0x80) != 0 || (frameFlags2 & 0x02) != 0)) {
               payload = _removeUnsync(payload);
+            }
+            if (majorVersion >= 4 &&
+                (frameFlags2 & 0x01) != 0 &&
+                payload.length >= 4) {
+              // Skip ID3v2.4 Data Length Indicator before frame payload.
+              payload = Uint8List.sublistView(payload, 4);
             }
 
             switch (frameId) {
@@ -149,15 +166,7 @@ class Id3Parser {
                 composer ??= _readTextFrame(payload);
                 break;
               case 'TXXX':
-                final pair = _readUserTextFrame(payload);
-                if (pair != null) {
-                  final desc = pair.$1.toLowerCase();
-                  if (desc == 'narrator' || desc == 'read by' || desc == 'reader') {
-                    narrator ??= pair.$2;
-                  } else if (desc == 'author') {
-                    albumArtist ??= pair.$2;
-                  }
-                }
+                applyUserText(_readUserTextFrame(payload));
                 break;
               case 'TRCK':
                 trackNumber ??= parseLeadingNumber(_readTextFrame(payload));
@@ -170,11 +179,12 @@ class Id3Parser {
                 if (parsed != null && parsed > 0) durationMs = parsed;
                 break;
               case 'APIC':
-                if (coverBytes == null) {
+                if (!coverIsFront) {
                   final pic = _readApic(payload);
-                  if (pic != null) {
+                  if (pic != null && (coverBytes == null || pic.$3 == 3)) {
                     coverBytes = pic.$1;
                     coverExt = pic.$2;
+                    coverIsFront = pic.$3 == 3;
                   }
                 }
                 break;
@@ -190,13 +200,18 @@ class Id3Parser {
       // ID3v1 fallback from tail of file.
       if (fileLen >= 128 &&
           (title == null || album == null || artist == null)) {
-        final tail = await readFileSlice(raf, fileLen - 128, 128);
+        final tail = await readFileSlice(
+          raf,
+          fileLen - 128,
+          128,
+          fileLength: fileLen,
+        );
         if (tail.length == 128 &&
             tail[0] == 0x54 &&
             tail[1] == 0x41 &&
             tail[2] == 0x47) {
           String readV1(int s, int l) => latin1
-              .decode(tail.sublist(s, s + l), allowInvalid: true)
+              .decode(Uint8List.sublistView(tail, s, s + l), allowInvalid: true)
               .replaceAll('\u0000', '')
               .trim();
           final v1Title = readV1(3, 30);
@@ -247,6 +262,8 @@ class Id3Parser {
         albumArtist: albumArtist,
         composer: composer,
         narrator: narrator,
+        seriesName: seriesName,
+        seriesIndex: seriesIndex,
         trackNumber: trackNumber,
         discNumber: discNumber,
         durationMs: durationMs,
@@ -260,14 +277,15 @@ class Id3Parser {
   }
 
   static Uint8List _removeUnsync(Uint8List src) {
-    final out = <int>[];
+    final out = Uint8List(src.length);
+    var writeIdx = 0;
     for (var i = 0; i < src.length; i++) {
-      out.add(src[i]);
+      out[writeIdx++] = src[i];
       if (src[i] == 0xFF && i + 1 < src.length && src[i + 1] == 0x00) {
         i++;
       }
     }
-    return Uint8List.fromList(out);
+    return Uint8List.sublistView(out, 0, writeIdx);
   }
 
   static String _readTextFrame(Uint8List payload) {
@@ -275,25 +293,35 @@ class Id3Parser {
     return decodeId3Text(payload[0], Uint8List.sublistView(payload, 1));
   }
 
+  /// Returns `(endOffsetOfText, byteLengthOfTerminator)` or `null` if missing.
+  static (int end, int termLen)? _findNullTerminator(
+    Uint8List data,
+    int start,
+    int encoding,
+  ) {
+    final isUtf16 = encoding == 1 || encoding == 2;
+    var pos = start;
+    if (isUtf16) {
+      while (pos + 1 < data.length &&
+          !(data[pos] == 0 && data[pos + 1] == 0)) {
+        pos += 2;
+      }
+      return pos + 1 < data.length ? (pos, 2) : null;
+    }
+    while (pos < data.length && data[pos] != 0) {
+      pos++;
+    }
+    return pos < data.length ? (pos, 1) : null;
+  }
+
   static (String, String)? _readUserTextFrame(Uint8List payload) {
     if (payload.length < 2) return null;
     final encoding = payload[0];
-    var sep = 1;
-    var sepLen = 1;
-    if (encoding == 1 || encoding == 2) {
-      sepLen = 2;
-      while (sep + 1 < payload.length &&
-          !(payload[sep] == 0 && payload[sep + 1] == 0)) {
-        sep += 2;
-      }
-    } else {
-      while (sep < payload.length && payload[sep] != 0) {
-        sep++;
-      }
-    }
-    if (sep >= payload.length) return null;
-    final desc = decodeId3Text(encoding, Uint8List.sublistView(payload, 1, sep));
-    final valueStart = sep + sepLen;
+    final term = _findNullTerminator(payload, 1, encoding);
+    if (term == null) return null;
+    final desc =
+        decodeId3Text(encoding, Uint8List.sublistView(payload, 1, term.$1));
+    final valueStart = term.$1 + term.$2;
     if (valueStart >= payload.length) return null;
     final val =
         decodeId3Text(encoding, Uint8List.sublistView(payload, valueStart));
@@ -301,73 +329,60 @@ class Id3Parser {
     return (desc, val);
   }
 
-  static (Uint8List, String)? _readApic(Uint8List payload) {
-    if (payload.length < 4) return null;
-    final encoding = payload[0];
-    var i = 1;
-    while (i < payload.length && payload[i] != 0) {
-      i++;
-    }
-    if (i >= payload.length) return null;
-    final mime = latin1.decode(payload.sublist(1, i), allowInvalid: true);
-    i += 1; // skip null
-    if (i >= payload.length) return null;
-    i += 1; // picture type
-
-    // Description terminated by 1 or 2 null bytes depending on encoding.
-    if (encoding == 1 || encoding == 2) {
-      while (i + 1 < payload.length &&
-          !(payload[i] == 0 && payload[i + 1] == 0)) {
-        i += 2;
-      }
-      i += 2;
-    } else {
-      while (i < payload.length && payload[i] != 0) {
-        i++;
-      }
-      i += 1;
-    }
-    if (i >= payload.length) return null;
-    final bytes = Uint8List.sublistView(payload, i);
+  static (Uint8List, String, int)? _finishPictureFrame(
+    Uint8List payload,
+    int descStart,
+    int encoding,
+    String mimeOrFormat,
+    int picType,
+  ) {
+    final term = _findNullTerminator(payload, descStart, encoding);
+    final imgStart = term != null ? term.$1 + term.$2 : payload.length;
+    if (imgStart >= payload.length) return null;
+    final bytes = Uint8List.sublistView(payload, imgStart);
     if (bytes.isEmpty) return null;
-    final ext = imageExtensionFromMimeOrBytes(mime, bytes) ?? 'jpg';
-    return (Uint8List.fromList(bytes), ext);
+    final ext = imageExtensionFromMimeOrBytes(mimeOrFormat, bytes);
+    return (Uint8List.fromList(bytes), ext, picType);
   }
 
-  static (Uint8List, String)? _readPicV22(Uint8List payload) {
+  static (Uint8List, String, int)? _readApic(Uint8List payload) {
+    if (payload.length < 4) return null;
+    final encoding = payload[0];
+    final mimeEnd = _findNullTerminator(payload, 1, 0);
+    if (mimeEnd == null) return null;
+    final mime = latin1.decode(
+      Uint8List.sublistView(payload, 1, mimeEnd.$1),
+      allowInvalid: true,
+    );
+    final picTypeIdx = mimeEnd.$1 + 1;
+    if (picTypeIdx >= payload.length) return null;
+    return _finishPictureFrame(
+      payload,
+      picTypeIdx + 1,
+      encoding,
+      mime,
+      payload[picTypeIdx],
+    );
+  }
+
+  static (Uint8List, String, int)? _readPicV22(Uint8List payload) {
     if (payload.length < 6) return null;
     final encoding = payload[0];
-    final format = latin1.decode(payload.sublist(1, 4), allowInvalid: true);
-    var i = 5;
-    if (encoding == 1 || encoding == 2) {
-      while (i + 1 < payload.length &&
-          !(payload[i] == 0 && payload[i + 1] == 0)) {
-        i += 2;
-      }
-      i += 2;
-    } else {
-      while (i < payload.length && payload[i] != 0) {
-        i++;
-      }
-      i += 1;
-    }
-    if (i >= payload.length) return null;
-    final bytes = Uint8List.sublistView(payload, i);
-    if (bytes.isEmpty) return null;
-    final ext = imageExtensionFromMimeOrBytes(format, bytes) ?? 'jpg';
-    return (Uint8List.fromList(bytes), ext);
+    final format = latin1.decode(
+      Uint8List.sublistView(payload, 1, 4),
+      allowInvalid: true,
+    );
+    return _finishPictureFrame(payload, 5, encoding, format, payload[4]);
   }
 
   static ExtractedChapter? _readChapFrame(Uint8List payload, int majorVersion) {
-    var i = 0;
-    while (i < payload.length && payload[i] != 0) {
-      i++;
-    }
+    final elemEnd = _findNullTerminator(payload, 0, 0);
+    if (elemEnd == null) return null;
     final elementId = latin1.decode(
-      payload.sublist(0, i),
+      Uint8List.sublistView(payload, 0, elemEnd.$1),
       allowInvalid: true,
     );
-    i++; // skip null
+    var i = elemEnd.$1 + 1;
     if (i + 16 > payload.length) return null;
 
     final startMs = readUint32BEAt(payload, i);
@@ -378,7 +393,7 @@ class Id3Parser {
     while (i + 10 <= payload.length) {
       if (payload[i] == 0) break;
       final subId = latin1.decode(
-        payload.sublist(i, i + 4),
+        Uint8List.sublistView(payload, i, i + 4),
         allowInvalid: true,
       );
       final subSize = majorVersion >= 4
@@ -394,7 +409,8 @@ class Id3Parser {
       }
     }
 
-    final durationMs = endMs > startMs ? endMs - startMs : 0;
+    final durationMs =
+        (endMs != 0xFFFFFFFF && endMs > startMs) ? endMs - startMs : 0;
     return ExtractedChapter(
       title: (chapterTitle != null && chapterTitle.isNotEmpty)
           ? chapterTitle
@@ -409,9 +425,25 @@ class Id3Parser {
     int audioStartOffset,
     int fileLen,
   ) async {
-    final probe = await readFileSlice(raf, audioStartOffset, 16384);
+    final probe = await readFileSlice(
+      raf,
+      audioStartOffset,
+      16384,
+      fileLength: fileLen,
+    );
     if (probe.length < 4) return 0;
 
+    const mpeg1Bitrates = [
+      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
+    ];
+    const mpeg2Bitrates = [
+      0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+    ];
+    const sampleRatesMpeg1 = [44100, 48000, 32000];
+    const sampleRatesMpeg2 = [22050, 24000, 16000];
+    const sampleRatesMpeg25 = [11025, 12000, 8000];
+
+    int? firstCandidateDuration;
     for (var i = 0; i + 4 <= probe.length; i++) {
       if (probe[i] != 0xFF || (probe[i + 1] & 0xE0) != 0xE0) continue;
 
@@ -423,6 +455,7 @@ class Id3Parser {
       final layerBits = (b1 >> 1) & 0x03; // 1=Layer III
       final bitrateIdx = (b2 >> 4) & 0x0F;
       final sampleRateIdx = (b2 >> 2) & 0x03;
+      final padding = (b2 >> 1) & 0x01;
       final channelMode = (b3 >> 6) & 0x03;
 
       if (versionBits == 1 ||
@@ -432,16 +465,6 @@ class Id3Parser {
           sampleRateIdx == 3) {
         continue;
       }
-
-      const mpeg1Bitrates = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
-      ];
-      const mpeg2Bitrates = [
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
-      ];
-      const sampleRatesMpeg1 = [44100, 48000, 32000];
-      const sampleRatesMpeg2 = [22050, 24000, 16000];
-      const sampleRatesMpeg25 = [11025, 12000, 8000];
 
       final isMpeg1 = versionBits == 3;
       final bitrateKbps =
@@ -460,7 +483,7 @@ class Id3Parser {
       final xingPos = i + 4 + sideInfoSize;
       if (xingPos + 12 <= probe.length) {
         final tag = latin1.decode(
-          probe.sublist(xingPos, xingPos + 4),
+          Uint8List.sublistView(probe, xingPos, xingPos + 4),
           allowInvalid: true,
         );
         if (tag == 'Xing' || tag == 'Info') {
@@ -472,6 +495,16 @@ class Id3Parser {
                   .round();
             }
           }
+          if ((xingFlags & 0x02) != 0 && bitrateKbps > 0) {
+            final bytesOffset =
+                (xingFlags & 0x01) != 0 ? xingPos + 12 : xingPos + 8;
+            if (bytesOffset + 4 <= probe.length) {
+              final totalBytes = readUint32BEAt(probe, bytesOffset);
+              if (totalBytes > 0) {
+                return ((totalBytes * 8) / bitrateKbps).round();
+              }
+            }
+          }
         }
       }
 
@@ -479,7 +512,7 @@ class Id3Parser {
       final vbriPos = i + 4 + 32;
       if (vbriPos + 18 <= probe.length) {
         final tag = latin1.decode(
-          probe.sublist(vbriPos, vbriPos + 4),
+          Uint8List.sublistView(probe, vbriPos, vbriPos + 4),
           allowInvalid: true,
         );
         if (tag == 'VBRI') {
@@ -491,13 +524,24 @@ class Id3Parser {
         }
       }
 
-      // Fallback CBR estimation from audio byte length.
+      // Fallback CBR estimation; verify a consecutive MPEG frame when within probe.
       final audioBytes = (fileLen - audioStartOffset - i).clamp(0, fileLen);
       if (bitrateKbps > 0 && audioBytes > 0) {
-        return ((audioBytes * 8) / bitrateKbps).round();
+        final estMs = ((audioBytes * 8) / bitrateKbps).round();
+        firstCandidateDuration ??= estMs;
+        final frameLen =
+            ((isMpeg1 ? 144 : 72) * bitrateKbps * 1000) ~/ sampleRate + padding;
+        final nextPos = i + frameLen;
+        if (frameLen >= 4 && nextPos + 4 <= probe.length) {
+          if (probe[nextPos] == 0xFF && (probe[nextPos + 1] & 0xE0) == 0xE0) {
+            return estMs;
+          }
+          continue;
+        }
+        return estMs;
       }
       break;
     }
-    return 0;
+    return firstCandidateDuration ?? 0;
   }
 }

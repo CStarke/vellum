@@ -12,6 +12,8 @@ import 'package:permission_handler/permission_handler.dart';
 import '../core/db/vellum_database.dart';
 import '../core/models/audiobook.dart';
 import '../features/library/library_scanner.dart';
+import '../features/library/metadata_parser.dart';
+import '../features/player/sleep_timer.dart';
 import '../features/player/vellum_audio_handler.dart';
 
 final vellumDatabaseProvider = Provider<VellumDatabase>((ref) {
@@ -26,6 +28,8 @@ final coverCacheDirProvider = Provider<String>((ref) {
   throw UnimplementedError('coverCacheDirProvider must be overridden');
 });
 
+final initialSettingsProvider = Provider<AppSettings?>((ref) => null);
+
 final settingsProvider =
     AsyncNotifierProvider<SettingsNotifier, AppSettings>(SettingsNotifier.new);
 
@@ -33,14 +37,31 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
   @override
   Future<AppSettings> build() async {
     final db = ref.watch(vellumDatabaseProvider);
-    return db.getSettings();
+    final preloaded = ref.watch(initialSettingsProvider);
+    var disposed = false;
+    final sub = db.settingsChanges.listen((updated) {
+      if (!disposed && state.value != updated) {
+        state = AsyncData(updated);
+      }
+    });
+    ref.onDispose(() {
+      disposed = true;
+      sub.cancel();
+    });
+    return preloaded ?? db.getSettings();
   }
 
   Future<void> updateSettings(AppSettings updated) async {
     final db = ref.read(vellumDatabaseProvider);
-    await db.saveSettings(updated);
     state = AsyncData(updated);
-    await ref.read(audioHandlerProvider).refreshSettings();
+    await db.saveSettings(updated);
+  }
+
+  Future<void> patch(
+    AppSettings Function(AppSettings current) transform,
+  ) async {
+    final current = state.value ?? await future;
+    await updateSettings(transform(current));
   }
 }
 
@@ -53,6 +74,16 @@ class LibraryRootsNotifier extends AsyncNotifier<List<LibraryRoot>> {
   @override
   Future<List<LibraryRoot>> build() async {
     final db = ref.watch(vellumDatabaseProvider);
+    var disposed = false;
+    final sub = db.rootsChanges.listen((_) {
+      if (!disposed) {
+        unawaited(refresh());
+      }
+    });
+    ref.onDispose(() {
+      disposed = true;
+      sub.cancel();
+    });
     return db.getLibraryRoots();
   }
 
@@ -68,15 +99,81 @@ final booksProvider =
 );
 
 class BooksNotifier extends AsyncNotifier<List<BookWithDetails>> {
+  bool _disposed = false;
+  bool _pendingFull = false;
+  final Set<String> _pendingIds = <String>{};
+  Future<void>? _refreshTask;
+
   @override
   Future<List<BookWithDetails>> build() async {
     final db = ref.watch(vellumDatabaseProvider);
+    _disposed = false;
+    final sub = db.bookChanges.listen(_scheduleSync);
+    ref.onDispose(() {
+      _disposed = true;
+      sub.cancel();
+    });
     return db.getAllBooksWithDetails();
   }
 
+  void _scheduleSync(Set<String>? ids) {
+    if (_disposed) return;
+    if (ids == null) {
+      _pendingFull = true;
+      _pendingIds.clear();
+    } else if (!_pendingFull) {
+      _pendingIds.addAll(ids);
+    }
+    _refreshTask ??= _drainUpdates();
+  }
+
+  Future<void> _drainUpdates() async {
+    try {
+      final db = ref.read(vellumDatabaseProvider);
+      while (!_disposed && (_pendingFull || _pendingIds.isNotEmpty)) {
+        final full = _pendingFull;
+        final ids = Set<String>.of(_pendingIds);
+        _pendingFull = false;
+        _pendingIds.clear();
+
+        final current = state.value;
+        if (!full && current != null && ids.length == 1) {
+          final bookId = ids.first;
+          final updated = await db.getBookWithDetails(bookId);
+          if (_disposed) return;
+          final idx = current.indexWhere((b) => b.book.id == bookId);
+          if (updated == null) {
+            if (idx >= 0) {
+              state = AsyncData([
+                for (var i = 0; i < current.length; i++)
+                  if (i != idx) current[i],
+              ]);
+            }
+          } else if (idx >= 0) {
+            state = AsyncData([
+              for (var i = 0; i < current.length; i++)
+                i == idx ? updated : current[i],
+            ]);
+          } else {
+            state = AsyncData(await db.getAllBooksWithDetails());
+          }
+        } else {
+          final all = await db.getAllBooksWithDetails();
+          if (_disposed) return;
+          state = AsyncData(all);
+        }
+      }
+    } finally {
+      _refreshTask = null;
+      if (!_disposed && (_pendingFull || _pendingIds.isNotEmpty)) {
+        _refreshTask = _drainUpdates();
+      }
+    }
+  }
+
   Future<void> refresh() async {
-    final db = ref.read(vellumDatabaseProvider);
-    state = AsyncData(await db.getAllBooksWithDetails());
+    _scheduleSync(null);
+    await _refreshTask;
   }
 }
 
@@ -105,10 +202,40 @@ class ScanStatusNotifier extends Notifier<ScanStatus> {
   void setStatus(ScanStatus status) => state = status;
 }
 
-final playbackSnapshotProvider = StreamProvider<ActivePlaybackSnapshot>((ref) async* {
+Stream<T> _seededBroadcastStream<T>(
+  T Function() readInitial,
+  Stream<T> updates,
+) {
+  late StreamController<T> controller;
+  StreamSubscription<T>? sub;
+  controller = StreamController<T>(
+    onListen: () {
+      sub = updates.listen(
+        controller.add,
+        onError: controller.addError,
+        onDone: controller.close,
+      );
+      controller.add(readInitial());
+    },
+    onCancel: () => sub?.cancel(),
+  );
+  return controller.stream;
+}
+
+final playbackSnapshotProvider = StreamProvider<ActivePlaybackSnapshot>((ref) {
   final handler = ref.watch(audioHandlerProvider);
-  yield handler.currentSnapshot;
-  yield* handler.snapshotStream;
+  return _seededBroadcastStream(
+    () => handler.currentSnapshot,
+    handler.snapshotStream,
+  );
+});
+
+final sleepTimerProvider = StreamProvider<SleepTimerState>((ref) {
+  final handler = ref.watch(audioHandlerProvider);
+  return _seededBroadcastStream(
+    () => handler.currentSleepTimer,
+    handler.sleepTimerStream,
+  );
 });
 
 final libraryControllerProvider = Provider<LibraryController>((ref) {
@@ -119,28 +246,43 @@ class LibraryController {
   LibraryController(this._ref);
 
   final Ref _ref;
+  Future<void>? _activeScan;
+  int _bookmarkNonce = 0;
 
-  Future<bool> _ensurePermissions() async {
-    if (!Platform.isAndroid) return true;
-
-    // Android 13+ audio + notification permissions, with legacy storage fallback.
-    final audioStatus = await Permission.audio.request();
-    if (audioStatus.isGranted) {
-      await Permission.notification.request();
-      return true;
+  Future<bool> _ensurePermissions({String? probePath}) async {
+    final permitted =
+        await ensureAndroidStorageReadPermission(probePath: probePath);
+    if (permitted && Platform.isAndroid) {
+      await _ensureNotificationPermission();
     }
+    return permitted;
+  }
 
-    final storageStatus = await Permission.storage.request();
-    if (storageStatus.isGranted) {
-      await Permission.notification.request();
-      return true;
-    }
-
-    return false;
+  Future<void> _ensureNotificationPermission() async {
+    if (!Platform.isAndroid) return;
+    try {
+      if (!await Permission.notification.isGranted) {
+        await Permission.notification.request();
+      }
+    } catch (_) {}
   }
 
   Future<String?> pickAndAddLibraryFolder() async {
-    final permitted = await _ensurePermissions();
+    final selectedDir = await _pickDirectoryPath();
+    if (selectedDir == null) return null;
+    if (selectedDir.startsWith('content://')) {
+      _ref.read(scanStatusProvider.notifier).setStatus(
+            const ScanStatus(
+              error:
+                  'This storage location cannot be read directly; choose a folder on internal storage.',
+            ),
+          );
+      return null;
+    }
+    if (selectedDir.trim().isEmpty) return null;
+
+    final normalized = p.normalize(selectedDir);
+    final permitted = await _ensurePermissions(probePath: normalized);
     if (!permitted) {
       _ref.read(scanStatusProvider.notifier).setStatus(
             const ScanStatus(
@@ -149,11 +291,6 @@ class LibraryController {
           );
       return null;
     }
-
-    final selectedDir = await _pickDirectoryPath();
-    if (selectedDir == null || selectedDir.trim().isEmpty) return null;
-
-    final normalized = p.normalize(selectedDir);
     final rootId =
         sha1.convert(utf8.encode(normalized)).toString().substring(0, 16);
     final label = p.basename(normalized).isEmpty
@@ -161,9 +298,7 @@ class LibraryController {
         : p.basename(normalized);
 
     final root = LibraryRoot(id: rootId, path: normalized, label: label);
-    final db = _ref.read(vellumDatabaseProvider);
-    await db.upsertLibraryRoot(root);
-    await _ref.read(libraryRootsProvider.notifier).refresh();
+    await _ref.read(vellumDatabaseProvider).upsertLibraryRoot(root);
     await scanRoot(root);
     return normalized;
   }
@@ -194,20 +329,44 @@ class LibraryController {
     return uri.toString();
   }
 
-  Future<void> scanRoot(
+  Future<bool> scanRoot(
     LibraryRoot root, {
     bool forceFullRescan = false,
   }) async {
-    final db = _ref.read(vellumDatabaseProvider);
-    final coverDir = _ref.read(coverCacheDirProvider);
-    final settings = await db.getSettings();
-    final scanner = LibraryScanner(db: db, coverCacheDirPath: coverDir);
-
-    _ref.read(scanStatusProvider.notifier).setStatus(
-          ScanStatus(isScanning: true, currentLabel: 'Scanning ${root.label}...'),
-        );
-
+    while (_activeScan != null) {
+      await _activeScan;
+    }
+    var ok = true;
+    final completer = Completer<void>();
+    _activeScan = completer.future;
     try {
+      final db = _ref.read(vellumDatabaseProvider);
+      final coverDir = _ref.read(coverCacheDirProvider);
+      final sampleFile = await db.getSampleChapterPathForRoot(root.id);
+      final permitted = await _ensurePermissions(
+        probePath: sampleFile ?? root.path,
+      );
+      if (!permitted) {
+        _ref.read(scanStatusProvider.notifier).setStatus(
+              const ScanStatus(
+                isScanning: false,
+                error:
+                    'Storage permission is needed to read audiobooks. Grant Audio or All files access and rescan.',
+              ),
+            );
+        return false;
+      }
+
+      final settings = await db.getSettings();
+      final scanner = LibraryScanner(db: db, coverCacheDirPath: coverDir);
+
+      _ref.read(scanStatusProvider.notifier).setStatus(
+            ScanStatus(
+              isScanning: true,
+              currentLabel: 'Scanning ${root.label}...',
+            ),
+          );
+
       final count = await scanner.scanRoot(
         root,
         cleanAlbumPrefixes: settings.cleanAlbumPrefixes,
@@ -222,9 +381,6 @@ class LibraryController {
               );
         },
       );
-      await _ref.read(audioHandlerProvider).clearIfBookMissing();
-      await _ref.read(libraryRootsProvider.notifier).refresh();
-      await _ref.read(booksProvider.notifier).refresh();
       _ref.read(scanStatusProvider.notifier).setStatus(
             ScanStatus(
               isScanning: false,
@@ -233,26 +389,39 @@ class LibraryController {
             ),
           );
     } catch (e) {
+      ok = false;
       _ref.read(scanStatusProvider.notifier).setStatus(
             ScanStatus(isScanning: false, error: 'Scan failed: $e'),
           );
+    } finally {
+      _activeScan = null;
+      completer.complete();
     }
+    return ok;
   }
 
   Future<void> rescanAll({bool forceFullRescan = false}) async {
     final db = _ref.read(vellumDatabaseProvider);
     final roots = await db.getLibraryRoots();
+    final errors = <String>[];
     for (final root in roots) {
-      await scanRoot(root, forceFullRescan: forceFullRescan);
+      final ok = await scanRoot(root, forceFullRescan: forceFullRescan);
+      if (!ok) {
+        errors.add(root.label);
+      }
+    }
+    if (errors.isNotEmpty) {
+      _ref.read(scanStatusProvider.notifier).setStatus(
+            ScanStatus(
+              isScanning: false,
+              error: 'Scan failed for: ${errors.join(', ')}',
+            ),
+          );
     }
   }
 
   Future<void> removeLibraryRoot(String rootId) async {
-    final db = _ref.read(vellumDatabaseProvider);
-    await db.deleteLibraryRoot(rootId);
-    await _ref.read(audioHandlerProvider).clearIfBookMissing();
-    await _ref.read(libraryRootsProvider.notifier).refresh();
-    await _ref.read(booksProvider.notifier).refresh();
+    await _ref.read(vellumDatabaseProvider).deleteLibraryRoot(rootId);
   }
 
   Future<void> addBookmark({
@@ -264,8 +433,9 @@ class LibraryController {
   }) async {
     final db = _ref.read(vellumDatabaseProvider);
     final now = DateTime.now().millisecondsSinceEpoch;
+    final nonce = ++_bookmarkNonce;
     final id = sha1
-        .convert(utf8.encode('$bookId|$chapterId|$globalPositionMs|$now'))
+        .convert(utf8.encode('$bookId|$chapterId|$globalPositionMs|$now|$nonce'))
         .toString()
         .substring(0, 20);
     await db.insertBookmark(
@@ -279,20 +449,13 @@ class LibraryController {
         createdAtMs: now,
       ),
     );
-    await _ref.read(booksProvider.notifier).refresh();
   }
 
-  Future<void> updateBookmarkNote(String bookmarkId, String note) async {
-    final db = _ref.read(vellumDatabaseProvider);
-    await db.updateBookmarkNote(bookmarkId, note.trim());
-    await _ref.read(booksProvider.notifier).refresh();
-  }
+  Future<void> updateBookmarkNote(String bookmarkId, String note) =>
+      _ref.read(vellumDatabaseProvider).updateBookmarkNote(bookmarkId, note.trim());
 
-  Future<void> deleteBookmark(String bookmarkId) async {
-    final db = _ref.read(vellumDatabaseProvider);
-    await db.deleteBookmark(bookmarkId);
-    await _ref.read(booksProvider.notifier).refresh();
-  }
+  Future<void> deleteBookmark(String bookmarkId) =>
+      _ref.read(vellumDatabaseProvider).deleteBookmark(bookmarkId);
 
   Future<String?> pickCoverImage() async {
     final files = await FilePicker.pickFiles(type: FileType.image);
@@ -300,6 +463,34 @@ class LibraryController {
     final path = files.first.path;
     if (path == null || path.trim().isEmpty) return null;
     return path;
+  }
+
+  String? _cleanOptionalText(String? value) =>
+      (value != null && value.trim().isNotEmpty) ? value.trim() : null;
+
+  String _coverExtOrDefault(String path) {
+    final ext = p.extension(path).toLowerCase();
+    return ext.isNotEmpty ? ext : '.jpg';
+  }
+
+  Future<String?> _resolveCustomCoverForBook(
+    Book book,
+    String? coverPath,
+  ) async {
+    if (coverPath == null ||
+        coverPath.isEmpty ||
+        coverPath == book.coverPath) {
+      return coverPath;
+    }
+    final src = File(coverPath);
+    if (!await src.exists()) return coverPath;
+
+    return writeCachedCoverBytes(
+      _ref.read(coverCacheDirProvider),
+      book.id,
+      await src.readAsBytes(),
+      _coverExtOrDefault(coverPath),
+    );
   }
 
   Future<void> updateBookMetadata({
@@ -312,35 +503,15 @@ class LibraryController {
     required String? coverPath,
   }) async {
     final db = _ref.read(vellumDatabaseProvider);
-    String? resolvedCoverPath = coverPath;
-    if (coverPath != null &&
-        coverPath.isNotEmpty &&
-        coverPath != book.coverPath) {
-      final src = File(coverPath);
-      if (await src.exists()) {
-        final coverDir = Directory(_ref.read(coverCacheDirProvider));
-        if (!await coverDir.exists()) {
-          await coverDir.create(recursive: true);
-        }
-        final ext = p.extension(coverPath).isNotEmpty
-            ? p.extension(coverPath).toLowerCase()
-            : '.jpg';
-        final target = File(p.join(coverDir.path, '${book.id}_custom$ext'));
-        await src.copy(target.path);
-        resolvedCoverPath = target.path;
-      }
-    }
-
-    String? cleanOpt(String? v) =>
-        (v != null && v.trim().isNotEmpty) ? v.trim() : null;
+    final resolvedCoverPath = await _resolveCustomCoverForBook(book, coverPath);
 
     final cleanTitle = displayTitle.trim().isEmpty
         ? book.displayTitle
         : displayTitle.trim();
-    final cleanAuthor = cleanOpt(author);
-    final cleanNarrator = cleanOpt(narrator);
-    final cleanSeries = cleanOpt(seriesName);
-    final cleanIndex = cleanOpt(seriesIndex);
+    final cleanAuthor = _cleanOptionalText(author);
+    final cleanNarrator = _cleanOptionalText(narrator);
+    final cleanSeries = _cleanOptionalText(seriesName);
+    final cleanIndex = _cleanOptionalText(seriesIndex);
 
     await db.updateBookMetadata(
       bookId: book.id,
@@ -352,53 +523,87 @@ class LibraryController {
       coverPath: resolvedCoverPath,
       hasCustomMetadata: true,
     );
-
-    final updatedBook = Book(
-      id: book.id,
-      rootId: book.rootId,
-      rawAlbum: book.rawAlbum,
-      displayTitle: cleanTitle,
-      author: cleanAuthor,
-      narrator: cleanNarrator,
-      seriesName: cleanSeries,
-      seriesIndex: cleanIndex,
-      folderPath: book.folderPath,
-      coverPath: resolvedCoverPath,
-      totalDurationMs: book.totalDurationMs,
-      formatKind: book.formatKind,
-      contentHash: book.contentHash,
-      addedAtMs: book.addedAtMs,
-      hasCustomMetadata: true,
-    );
-    _ref.read(audioHandlerProvider).updateCurrentBookMetadata(updatedBook);
-    await _ref.read(booksProvider.notifier).refresh();
   }
 
-  Future<void> resetBookMetadata(Book book) async {
+  Future<void> updateMultipleBooksMetadata({
+    required List<Book> books,
+    bool updateAuthor = false,
+    String? author,
+    bool updateNarrator = false,
+    String? narrator,
+    bool updateSeriesName = false,
+    String? seriesName,
+    bool updateCover = false,
+    String? coverPath,
+    Map<String, String>? seriesIndicesByBookId,
+  }) async {
+    if (books.isEmpty) return;
+
     final db = _ref.read(vellumDatabaseProvider);
-    await db.updateBookMetadata(
-      bookId: book.id,
-      displayTitle: book.displayTitle,
-      author: book.author,
-      narrator: book.narrator,
-      seriesName: book.seriesName,
-      seriesIndex: book.seriesIndex,
-      coverPath: book.coverPath,
-      hasCustomMetadata: false,
-      resetContentHash: true,
+    final coverPathsByBookId = <String, String?>{};
+    if (updateCover) {
+      final src = (coverPath != null && coverPath.isNotEmpty)
+          ? File(coverPath)
+          : null;
+      if (src != null && await src.exists()) {
+        final bytes = await src.readAsBytes();
+        final coverDir = _ref.read(coverCacheDirProvider);
+        final ext = _coverExtOrDefault(coverPath!);
+        for (final book in books) {
+          coverPathsByBookId[book.id] = coverPath == book.coverPath
+              ? coverPath
+              : await writeCachedCoverBytes(coverDir, book.id, bytes, ext);
+        }
+      } else {
+        for (final book in books) {
+          coverPathsByBookId[book.id] = coverPath;
+        }
+      }
+    }
+
+    final patch = BookMetadataBatchPatch(
+      updateAuthor: updateAuthor,
+      author: updateAuthor ? _cleanOptionalText(author) : null,
+      updateNarrator: updateNarrator,
+      narrator: updateNarrator ? _cleanOptionalText(narrator) : null,
+      updateSeriesName: updateSeriesName,
+      seriesName: updateSeriesName ? _cleanOptionalText(seriesName) : null,
+      updateCover: updateCover,
+      coverPathsByBookId: coverPathsByBookId,
+      seriesIndicesByBookId: seriesIndicesByBookId,
     );
-    final roots = await db.getLibraryRoots();
-    final root = roots.where((r) => r.id == book.rootId).firstOrNull;
-    if (root != null) {
-      await scanRoot(root, forceFullRescan: true);
-    } else {
-      await _ref.read(booksProvider.notifier).refresh();
+
+    await db.updateBooksMetadataBatch(
+      bookIds: [for (final b in books) b.id],
+      patch: patch,
+    );
+  }
+
+  Future<void> resetBookMetadata(Book book) =>
+      resetMultipleBooksMetadata([book]);
+
+  Future<void> resetMultipleBooksMetadata(List<Book> books) async {
+    if (books.isEmpty) return;
+
+    final db = _ref.read(vellumDatabaseProvider);
+    await db.resetBooksMetadataFlags([for (final b in books) b.id]);
+
+    final detailsList = <BookWithDetails>[];
+    for (final book in books) {
+      final details = await db.getBookWithDetails(book.id);
+      if (details != null) detailsList.add(details);
     }
-    final refreshed = await _ref.read(booksProvider.future);
-    final updated = refreshed.where((b) => b.book.id == book.id).firstOrNull;
-    if (updated != null) {
-      _ref.read(audioHandlerProvider).updateCurrentBookMetadata(updated.book);
-    }
+    if (detailsList.isEmpty) return;
+
+    final settings = await db.getSettings();
+    final scanner = LibraryScanner(
+      db: db,
+      coverCacheDirPath: _ref.read(coverCacheDirProvider),
+    );
+    await scanner.reparseBooks(
+      detailsList,
+      cleanAlbumPrefixes: settings.cleanAlbumPrefixes,
+    );
   }
 
   Future<void> openAndPlayBook(
@@ -406,17 +611,87 @@ class LibraryController {
     bool autoPlay = true,
     int? startGlobalMs,
   }) async {
-    final handler = _ref.read(audioHandlerProvider);
-    await handler.openBook(
-      details,
-      autoPlay: autoPlay,
-      overrideGlobalMs: startGlobalMs,
-    );
-    await _ref.read(booksProvider.notifier).refresh();
+    if (autoPlay) {
+      await _ensureNotificationPermission();
+    }
+    await _ref.read(audioHandlerProvider).openBook(
+          details,
+          autoPlay: autoPlay,
+          overrideGlobalMs: startGlobalMs,
+        );
   }
 }
 
 Future<String> resolveCoverCacheDir() async {
   final supportDir = await getApplicationSupportDirectory();
   return p.join(supportDir.path, 'covers');
+}
+
+Future<bool> _canOpenFileOrListDir(String path) async {
+  try {
+    final type = await FileSystemEntity.type(path, followLinks: false);
+    if (type == FileSystemEntityType.file) {
+      final raf = await File(path).open();
+      await raf.close();
+      return true;
+    }
+    if (type == FileSystemEntityType.directory) {
+      await for (final entity in Directory(path).list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) {
+          final ext = p.extension(entity.path).toLowerCase();
+          if (AudioMetadataParser.supportedExtensions.contains(ext) ||
+              ext == '.cue') {
+            final raf = await entity.open();
+            await raf.close();
+            return true;
+          }
+        }
+      }
+      return true;
+    }
+    return true;
+  } on FileSystemException catch (e) {
+    // EACCES (13) or EPERM (1) indicates Android Scoped Storage denial.
+    final code = e.osError?.errorCode;
+    if (code == 13 || code == 1) return false;
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
+
+/// Ensures Vellum can read local audiobook files on Android 11–17, falling back
+/// to `MANAGE_EXTERNAL_STORAGE` if `READ_MEDIA_AUDIO` is denied or blocked by
+/// Scoped Storage FUSE (`EACCES`).
+Future<bool> ensureAndroidStorageReadPermission({String? probePath}) async {
+  if (!Platform.isAndroid) return true;
+
+  try {
+    if (await Permission.manageExternalStorage.isGranted) {
+      return true;
+    }
+
+    var hasMediaPerm = (await Permission.audio.request()).isGranted;
+    if (!hasMediaPerm) {
+      hasMediaPerm = (await Permission.storage.request()).isGranted;
+    }
+
+    if (hasMediaPerm) {
+      if (probePath == null || await _canOpenFileOrListDir(probePath)) {
+        return true;
+      }
+    }
+
+    final manageStatus = await Permission.manageExternalStorage.request();
+    if (manageStatus.isGranted) {
+      return true;
+    }
+
+    return hasMediaPerm;
+  } catch (_) {
+    return false;
+  }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -10,8 +11,46 @@ class VellumDatabase {
   VellumDatabase._(this._db);
 
   final Database _db;
+  final StreamController<void> _rootsChanged = StreamController<void>.broadcast();
+  final StreamController<Set<String>?> _booksChanged =
+      StreamController<Set<String>?>.broadcast();
+  final StreamController<AppSettings> _settingsChanged =
+      StreamController<AppSettings>.broadcast();
 
-  static const int _schemaVersion = 2;
+  Stream<void> get rootsChanges => _rootsChanged.stream;
+  Stream<Set<String>?> get bookChanges => _booksChanged.stream;
+  Stream<AppSettings> get settingsChanges => _settingsChanged.stream;
+
+  void _notifyRootsChanged() {
+    if (!_rootsChanged.isClosed) _rootsChanged.add(null);
+  }
+
+  void _notifyBooksChanged([Set<String>? bookIds]) {
+    if (!_booksChanged.isClosed) _booksChanged.add(bookIds);
+  }
+
+  void _notifySettingsChanged(AppSettings settings) {
+    if (!_settingsChanged.isClosed) _settingsChanged.add(settings);
+  }
+
+  static const int _schemaVersion = 6;
+
+  static OpenDatabaseOptions _buildOptions({bool enableWal = false}) =>
+      OpenDatabaseOptions(
+        version: _schemaVersion,
+        onConfigure: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON');
+          await db.execute('PRAGMA busy_timeout = 5000');
+          if (enableWal) {
+            try {
+              await db.rawQuery('PRAGMA journal_mode = WAL');
+            } catch (_) {}
+          }
+        },
+        onCreate: _onCreate,
+        onUpgrade: _onUpgrade,
+        onDowngrade: _resetSchema,
+      );
 
   static Future<VellumDatabase> open({String? customPath}) async {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -27,14 +66,7 @@ class VellumDatabase {
 
     final db = await databaseFactory.openDatabase(
       dbPath,
-      options: OpenDatabaseOptions(
-        version: _schemaVersion,
-        onConfigure: (db) async {
-          await db.execute('PRAGMA foreign_keys = ON');
-        },
-        onCreate: _onCreate,
-        onUpgrade: _onUpgrade,
-      ),
+      options: _buildOptions(enableWal: true),
     );
     return VellumDatabase._(db);
   }
@@ -43,14 +75,7 @@ class VellumDatabase {
     sqfliteFfiInit();
     final db = await databaseFactoryFfi.openDatabase(
       inMemoryDatabasePath,
-      options: OpenDatabaseOptions(
-        version: _schemaVersion,
-        onConfigure: (db) async {
-          await db.execute('PRAGMA foreign_keys = ON');
-        },
-        onCreate: _onCreate,
-        onUpgrade: _onUpgrade,
-      ),
+      options: _buildOptions(enableWal: false),
     );
     return VellumDatabase._(db);
   }
@@ -60,11 +85,40 @@ class VellumDatabase {
     int oldVersion,
     int newVersion,
   ) async {
-    if (oldVersion < 2) {
-      await db.execute(
-        'ALTER TABLE books ADD COLUMN has_custom_metadata INTEGER NOT NULL DEFAULT 0',
-      );
+    if (oldVersion < 4) {
+      await _resetSchema(db, oldVersion, newVersion);
+      return;
     }
+    if (oldVersion < 5) {
+      final cols = await db.rawQuery('PRAGMA table_info(app_settings)');
+      final hasCol = cols.any((c) => c['name'] == 'group_single_books');
+      if (!hasCol) {
+        await db.execute(
+          'ALTER TABLE app_settings ADD COLUMN group_single_books INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+    }
+    if (oldVersion < 6) {
+      await _createIndexes(db);
+    }
+  }
+
+  static Future<void> _resetSchema(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    for (final table in const [
+      'bookmarks',
+      'playback_states',
+      'chapters',
+      'books',
+      'library_roots',
+      'app_settings',
+    ]) {
+      await db.execute('DROP TABLE IF EXISTS $table');
+    }
+    await _onCreate(db, newVersion);
   }
 
   static Future<void> _onCreate(Database db, int version) async {
@@ -146,14 +200,38 @@ class VellumDatabase {
         skip_forward_seconds INTEGER NOT NULL DEFAULT 15,
         accent_preset TEXT NOT NULL DEFAULT 'amber',
         library_view_mode TEXT NOT NULL DEFAULT 'grid',
-        clean_album_prefixes INTEGER NOT NULL DEFAULT 1
+        clean_album_prefixes INTEGER NOT NULL DEFAULT 1,
+        library_group_by TEXT NOT NULL DEFAULT 'none',
+        library_group_style TEXT NOT NULL DEFAULT 'inline',
+        group_single_books INTEGER NOT NULL DEFAULT 0
       )
     ''');
 
     await db.insert('app_settings', const AppSettings().toMap());
+    await _createIndexes(db);
   }
 
-  Future<void> close() => _db.close();
+  static Future<void> _createIndexes(Database db) async {
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_books_root_id ON books(root_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_chapters_book_index ON chapters(book_id, index_num)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_bookmarks_book_created ON bookmarks(book_id, created_at_ms)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_playback_states_last_played ON playback_states(last_played_at_ms)',
+    );
+  }
+
+  Future<void> close() async {
+    await _rootsChanged.close();
+    await _booksChanged.close();
+    await _settingsChanged.close();
+    await _db.close();
+  }
 
   // --- Library Roots ---
 
@@ -163,11 +241,36 @@ class VellumDatabase {
   }
 
   Future<void> upsertLibraryRoot(LibraryRoot root) async {
-    await _db.insert(
-      'library_roots',
-      root.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _db.transaction((txn) async {
+      // Update in place rather than INSERT OR REPLACE so ON DELETE CASCADE
+      // never wipes books/progress for this root.
+      final existingByPath = await txn.query(
+        'library_roots',
+        columns: ['id'],
+        where: 'path = ?',
+        whereArgs: [root.path],
+        limit: 1,
+      );
+      final targetId = existingByPath.isNotEmpty
+          ? existingByPath.first['id']! as String
+          : root.id;
+      final updated = await txn.update(
+        'library_roots',
+        {
+          'path': root.path,
+          'label': root.label,
+          'source_type': root.sourceType,
+          if (root.lastScannedAtMs != null)
+            'last_scanned_at_ms': root.lastScannedAtMs,
+        },
+        where: 'id = ?',
+        whereArgs: [targetId],
+      );
+      if (updated == 0) {
+        await txn.insert('library_roots', root.toMap());
+      }
+    });
+    _notifyRootsChanged();
   }
 
   Future<void> updateLibraryRootScanned(String rootId, int timestampMs) async {
@@ -177,6 +280,7 @@ class VellumDatabase {
       where: 'id = ?',
       whereArgs: [rootId],
     );
+    _notifyRootsChanged();
   }
 
   Future<void> deleteLibraryRoot(String rootId) async {
@@ -185,6 +289,8 @@ class VellumDatabase {
       where: 'id = ?',
       whereArgs: [rootId],
     );
+    _notifyRootsChanged();
+    _notifyBooksChanged();
   }
 
   // --- Books & Chapters ---
@@ -219,6 +325,7 @@ class VellumDatabase {
           'series_name',
           'series_index',
           'cover_path',
+          'added_at_ms',
           'has_custom_metadata',
         ],
         where: 'id = ?',
@@ -227,42 +334,52 @@ class VellumDatabase {
       );
 
       var bookToSave = book;
-      if (existing.isNotEmpty &&
-          ((existing.first['has_custom_metadata'] as int?) ?? 0) == 1) {
+      if (existing.isNotEmpty) {
         final row = existing.first;
+        final existingAddedAt = (row['added_at_ms'] as int?) ?? book.addedAtMs;
+        final hasCustom = ((row['has_custom_metadata'] as int?) ?? 0) == 1;
         bookToSave = Book(
           id: book.id,
           rootId: book.rootId,
           rawAlbum: book.rawAlbum,
-          displayTitle: (row['display_title'] as String?) ?? book.displayTitle,
-          author: row['author'] as String?,
-          narrator: row['narrator'] as String?,
-          seriesName: row['series_name'] as String?,
-          seriesIndex: row['series_index'] as String?,
+          displayTitle: hasCustom
+              ? ((row['display_title'] as String?) ?? book.displayTitle)
+              : book.displayTitle,
+          author: hasCustom ? (row['author'] as String?) : book.author,
+          narrator: hasCustom ? (row['narrator'] as String?) : book.narrator,
+          seriesName:
+              hasCustom ? (row['series_name'] as String?) : book.seriesName,
+          seriesIndex:
+              hasCustom ? (row['series_index'] as String?) : book.seriesIndex,
           folderPath: book.folderPath,
-          coverPath: row['cover_path'] as String?,
+          coverPath: hasCustom ? (row['cover_path'] as String?) : book.coverPath,
           totalDurationMs: book.totalDurationMs,
           formatKind: book.formatKind,
           contentHash: book.contentHash,
-          addedAtMs: book.addedAtMs,
-          hasCustomMetadata: true,
+          addedAtMs: existingAddedAt,
+          hasCustomMetadata: hasCustom,
         );
+        // Update in place instead of INSERT OR REPLACE so playback_states and
+        // bookmarks are never deleted by ON DELETE CASCADE.
+        final updateMap = bookToSave.toMap()..remove('id');
+        await txn.update(
+          'books',
+          updateMap,
+          where: 'id = ?',
+          whereArgs: [book.id],
+        );
+      } else {
+        await txn.insert('books', bookToSave.toMap());
       }
 
-      await txn.insert(
-        'books',
-        bookToSave.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      await txn.delete('chapters', where: 'book_id = ?', whereArgs: [book.id]);
+      final batch = txn.batch();
+      batch.delete('chapters', where: 'book_id = ?', whereArgs: [book.id]);
       for (final chapter in chapters) {
-        await txn.insert(
-          'chapters',
-          chapter.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        batch.insert('chapters', chapter.toMap());
       }
+      await batch.commit(noResult: true);
     });
+    _notifyBooksChanged({book.id});
   }
 
   Future<void> updateBookMetadata({
@@ -274,7 +391,6 @@ class VellumDatabase {
     required String? seriesIndex,
     required String? coverPath,
     required bool hasCustomMetadata,
-    bool resetContentHash = false,
   }) async {
     await _db.update(
       'books',
@@ -286,29 +402,112 @@ class VellumDatabase {
         'series_index': seriesIndex,
         'cover_path': coverPath,
         'has_custom_metadata': hasCustomMetadata ? 1 : 0,
-        if (resetContentHash) 'content_hash': '',
       },
       where: 'id = ?',
       whereArgs: [bookId],
     );
+    _notifyBooksChanged({bookId});
+  }
+
+  /// Applies selective metadata overrides across [bookIds] in one transaction.
+  Future<void> updateBooksMetadataBatch({
+    required List<String> bookIds,
+    required BookMetadataBatchPatch patch,
+  }) async {
+    if (bookIds.isEmpty) return;
+    await _db.transaction((txn) async {
+      for (final id in bookIds) {
+        final values = <String, Object?>{
+          'has_custom_metadata': 1,
+          if (patch.updateAuthor) 'author': patch.author,
+          if (patch.updateNarrator) 'narrator': patch.narrator,
+          if (patch.updateSeriesName) 'series_name': patch.seriesName,
+          if (patch.updateCover) 'cover_path': patch.coverPathsByBookId[id],
+          if (patch.seriesIndicesByBookId != null &&
+              patch.seriesIndicesByBookId!.containsKey(id))
+            'series_index': patch.seriesIndicesByBookId![id],
+        };
+        await txn.update(
+          'books',
+          values,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+    });
+    _notifyBooksChanged(bookIds.toSet());
+  }
+
+  /// Clears custom metadata flags across [bookIds] without disturbing content hashes.
+  Future<void> resetBooksMetadataFlags(List<String> bookIds) async {
+    if (bookIds.isEmpty) return;
+    await _db.transaction((txn) async {
+      for (final id in bookIds) {
+        await txn.update(
+          'books',
+          {'has_custom_metadata': 0},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+    });
+    _notifyBooksChanged(bookIds.toSet());
   }
 
   Future<void> deleteMissingBooksForRoot(
     String rootId,
     Set<String> presentBookIds,
   ) async {
+    final deletedIds = <String>{};
+    await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'books',
+        columns: ['id'],
+        where: 'root_id = ?',
+        whereArgs: [rootId],
+      );
+      final batch = txn.batch();
+      for (final row in rows) {
+        final id = row['id']! as String;
+        if (!presentBookIds.contains(id)) {
+          deletedIds.add(id);
+          batch.delete('books', where: 'id = ?', whereArgs: [id]);
+        }
+      }
+      if (deletedIds.isNotEmpty) {
+        await batch.commit(noResult: true);
+      }
+    });
+    if (deletedIds.isNotEmpty) {
+      _notifyBooksChanged(deletedIds);
+    }
+  }
+
+  Future<Set<String>> getAllBookCoverPaths() async {
     final rows = await _db.query(
       'books',
-      columns: ['id'],
-      where: 'root_id = ?',
-      whereArgs: [rootId],
+      columns: ['cover_path'],
+      where: 'cover_path IS NOT NULL',
     );
-    for (final row in rows) {
-      final id = row['id']! as String;
-      if (!presentBookIds.contains(id)) {
-        await _db.delete('books', where: 'id = ?', whereArgs: [id]);
-      }
-    }
+    return {
+      for (final row in rows)
+        if (row['cover_path'] is String) row['cover_path']! as String,
+    };
+  }
+
+  Future<String?> getSampleChapterPathForRoot(String rootId) async {
+    final rows = await _db.rawQuery(
+      '''
+      SELECT c.file_path
+      FROM chapters c
+      INNER JOIN books b ON b.id = c.book_id
+      WHERE b.root_id = ?
+      LIMIT 1
+      ''',
+      [rootId],
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['file_path'] as String?;
   }
 
   Future<void> updateChapterDuration(
@@ -340,24 +539,27 @@ class VellumDatabase {
         whereArgs: [bookId],
       );
     });
+    _notifyBooksChanged({bookId});
   }
 
   Future<List<BookWithDetails>> getAllBooksWithDetails() async {
-    final bookRows = await _db.query(
-      'books',
-      orderBy: 'display_title COLLATE NOCASE ASC',
-    );
+    final (bookRows, chapterRows, stateRows, bookmarkRows) =
+        await _db.transaction((txn) async {
+      final b = await txn.query('books');
+      if (b.isEmpty) {
+        return (
+          const <Map<String, Object?>>[],
+          const <Map<String, Object?>>[],
+          const <Map<String, Object?>>[],
+          const <Map<String, Object?>>[],
+        );
+      }
+      final c = await txn.query('chapters', orderBy: 'book_id ASC, index_num ASC');
+      final s = await txn.query('playback_states');
+      final bm = await txn.query('bookmarks', orderBy: 'created_at_ms DESC');
+      return (b, c, s, bm);
+    });
     if (bookRows.isEmpty) return [];
-
-    final chapterRows = await _db.query(
-      'chapters',
-      orderBy: 'book_id ASC, index_num ASC',
-    );
-    final stateRows = await _db.query('playback_states');
-    final bookmarkRows = await _db.query(
-      'bookmarks',
-      orderBy: 'created_at_ms DESC',
-    );
 
     final chaptersByBook = <String, List<Chapter>>{};
     for (final row in chapterRows) {
@@ -457,6 +659,7 @@ class VellumDatabase {
       state.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    _notifyBooksChanged({state.bookId});
   }
 
   // --- Bookmarks ---
@@ -467,23 +670,46 @@ class VellumDatabase {
       bookmark.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    _notifyBooksChanged({bookmark.bookId});
   }
 
   Future<void> updateBookmarkNote(String bookmarkId, String note) async {
-    await _db.update(
-      'bookmarks',
-      {'note': note},
-      where: 'id = ?',
-      whereArgs: [bookmarkId],
-    );
+    final bookId = await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'bookmarks',
+        columns: ['book_id'],
+        where: 'id = ?',
+        whereArgs: [bookmarkId],
+        limit: 1,
+      );
+      await txn.update(
+        'bookmarks',
+        {'note': note},
+        where: 'id = ?',
+        whereArgs: [bookmarkId],
+      );
+      return rows.isEmpty ? null : rows.first['book_id'] as String?;
+    });
+    _notifyBooksChanged(bookId != null ? {bookId} : null);
   }
 
   Future<void> deleteBookmark(String bookmarkId) async {
-    await _db.delete(
-      'bookmarks',
-      where: 'id = ?',
-      whereArgs: [bookmarkId],
-    );
+    final bookId = await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'bookmarks',
+        columns: ['book_id'],
+        where: 'id = ?',
+        whereArgs: [bookmarkId],
+        limit: 1,
+      );
+      await txn.delete(
+        'bookmarks',
+        where: 'id = ?',
+        whereArgs: [bookmarkId],
+      );
+      return rows.isEmpty ? null : rows.first['book_id'] as String?;
+    });
+    _notifyBooksChanged(bookId != null ? {bookId} : null);
   }
 
   // --- Settings ---
@@ -504,5 +730,6 @@ class VellumDatabase {
       settings.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    _notifySettingsChanged(settings);
   }
 }

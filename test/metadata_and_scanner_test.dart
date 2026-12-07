@@ -365,5 +365,57 @@ FILE "Dune.mp3" MP3
       expect(reloaded.book.coverPath, isNull);
       expect(reloaded.book.hasCustomMetadata, isTrue);
     });
+
+    test('parses TXXX series and series_part into scanned book records',
+        () async {
+      final bookDir = Directory(
+        p.join(tempDir.path, 'Jennifer Lynn Barnes', 'The Inheritance Games'),
+      );
+      await bookDir.create(recursive: true);
+
+      final mp3File = File(
+        p.join(bookDir.path, '0.5 - The Same Backward as Forward.mp3'),
+      );
+      await mp3File.writeAsBytes(
+        _buildId3v23File([
+          _id3TextFrame('TALB', 'The Same Backward as Forward'),
+          _id3TextFrame('TIT2', 'The Same Backward as Forward'),
+          _id3TextFrame('TPE2', 'Jennifer Lynn Barnes'),
+          _id3TextFrame('TPE1', 'Christie Moreau'),
+          _id3TxxxFrame('NARRATOR', 'Christie Moreau'),
+          _id3TxxxFrame('SERIES', 'The Inheritance Games'),
+          _id3TxxxFrame('SERIES_PART', '0.5'),
+          _id3TextFrame('TLEN', '60000'),
+          _id3ChapFrame('ch0', 0, 60000, 'Chapter 1'),
+        ]),
+      );
+
+      final parsedMeta = await AudioMetadataParser.parseFile(mp3File.path);
+      expect(parsedMeta.seriesName, 'The Inheritance Games');
+      expect(parsedMeta.seriesIndex, '0.5');
+
+      final root = LibraryRoot(
+        id: 'r_series',
+        path: tempDir.path,
+        label: 'Series Test',
+      );
+      await db.upsertLibraryRoot(root);
+      final scanner = LibraryScanner(
+        db: db,
+        coverCacheDirPath: p.join(tempDir.path, 'cache'),
+      );
+
+      final count = await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+      expect(count, 1);
+
+      final books = await db.getAllBooksWithDetails();
+      expect(books.length, 1);
+      final scanned = books.first.book;
+      expect(scanned.displayTitle, 'The Same Backward as Forward');
+      expect(scanned.author, 'Jennifer Lynn Barnes');
+      expect(scanned.narrator, 'Christie Moreau');
+      expect(scanned.seriesName, 'The Inheritance Games');
+      expect(scanned.seriesIndex, '0.5');
+    });
   });
 }

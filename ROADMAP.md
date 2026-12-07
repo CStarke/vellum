@@ -18,8 +18,8 @@ This file tracks all planned features deferred beyond V1 so nothing gets lost be
 
 ## Phase 2A — Listening Polish
 - [ ] **Playback speed controls** (0.5x–3.0x with pitch preservation) + **per-book speed memory**
-- [ ] **Smart rewind** (automatic 2–5s rewind after pauses)
-- [ ] **Sleep timer** (timed countdown + "end of current chapter")
+- [x] **Smart rewind** (automatic 2–5s rewind after pauses)
+- [x] **Sleep timer** (timed countdown + "end of current chapter")
 - [ ] **Audio enhancements**: volume boost / loudness normalization & silence trimming
 - [ ] **Title cleaning rule editor & manual book metadata override UI** (e.g., customizing how prefixes like `HP01:` are parsed into series + clean title)
 - [ ] **Listening history & stats** (recent positions log in case you fall asleep, hours listened)

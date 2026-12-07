@@ -45,6 +45,7 @@ ThemeData buildVellumTheme(String accentPreset) {
   return ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
+    fontFamily: 'ZillaSlab',
     colorScheme: colorScheme,
     scaffoldBackgroundColor: VellumPalette.bg,
     cardColor: VellumPalette.surface,
@@ -88,6 +89,26 @@ ThemeData buildVellumTheme(String accentPreset) {
       ),
       behavior: SnackBarBehavior.floating,
     ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: VellumPalette.bg,
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      labelStyle: const TextStyle(color: VellumPalette.textSecondary),
+      hintStyle: const TextStyle(color: VellumPalette.textMuted, fontSize: 13),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: VellumPalette.hairline),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: VellumPalette.hairline),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: accent, width: 1.5),
+      ),
+    ),
   );
 }
 
@@ -106,5 +127,62 @@ const TextStyle vellumDisplayStyle = TextStyle(
 );
 
 const TextStyle vellumTabularStyle = TextStyle(
+  fontFamily: 'ZillaSlab',
   fontFeatures: [FontFeature.tabularFigures()],
 );
+
+const TextStyle vellumDisplayTabularStyle = TextStyle(
+  fontFamily: 'JosefinSlab',
+  color: VellumPalette.textPrimary,
+  fontFeatures: [FontFeature.tabularFigures()],
+);
+
+const WidgetStatePropertyAll<Color> vellumNoOverlay =
+    WidgetStatePropertyAll<Color>(Colors.transparent);
+
+/// Shared splash-free [InkWell] matching Vellum's subtle tap interaction style.
+class VellumNoSplashInkWell extends StatelessWidget {
+  const VellumNoSplashInkWell({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.onLongPress,
+    this.borderRadius,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final BorderRadius? borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      splashFactory: NoSplash.splashFactory,
+      overlayColor: vellumNoOverlay,
+      highlightColor: Colors.transparent,
+      splashColor: Colors.transparent,
+      borderRadius: borderRadius,
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: child,
+    );
+  }
+}
+
+/// Shared drag handle pill for modal bottom sheets.
+class VellumSheetHandle extends StatelessWidget {
+  const VellumSheetHandle({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 36,
+      height: 4,
+      decoration: BoxDecoration(
+        color: VellumPalette.hairline,
+        borderRadius: BorderRadius.circular(2),
+      ),
+    );
+  }
+}

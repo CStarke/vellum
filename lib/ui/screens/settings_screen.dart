@@ -1,10 +1,11 @@
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
+import '../widgets/skip_arrow_icon.dart';
+import '../widgets/vellum_numeric_field.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -13,6 +14,7 @@ class SettingsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
     final roots = ref.watch(libraryRootsProvider).value ?? const [];
+    final scanStatus = ref.watch(scanStatusProvider);
     final controller = ref.read(libraryControllerProvider);
     final accent = Theme.of(context).colorScheme.primary;
 
@@ -35,20 +37,12 @@ class SettingsScreen extends ConsumerWidget {
             child: _SkipIntervalsRow(
               skipBackSeconds: settings.skipBackSeconds,
               skipForwardSeconds: settings.skipForwardSeconds,
-              onBackChanged: (sec) {
-                final latest =
-                    ref.read(settingsProvider).value ?? settings;
-                ref.read(settingsProvider.notifier).updateSettings(
-                      latest.copyWith(skipBackSeconds: sec),
-                    );
-              },
-              onForwardChanged: (sec) {
-                final latest =
-                    ref.read(settingsProvider).value ?? settings;
-                ref.read(settingsProvider.notifier).updateSettings(
-                      latest.copyWith(skipForwardSeconds: sec),
-                    );
-              },
+              onBackChanged: (sec) => ref
+                  .read(settingsProvider.notifier)
+                  .patch((s) => s.copyWith(skipBackSeconds: sec)),
+              onForwardChanged: (sec) => ref
+                  .read(settingsProvider.notifier)
+                  .patch((s) => s.copyWith(skipForwardSeconds: sec)),
             ),
           ),
           const SizedBox(height: 24),
@@ -105,9 +99,22 @@ class SettingsScreen extends ConsumerWidget {
                         const SizedBox(width: 10),
                         Expanded(
                           child: FilledButton.icon(
-                            onPressed: controller.rescanAll,
-                            icon: const Icon(Icons.refresh_rounded, size: 18),
-                            label: const Text('Rescan All'),
+                            onPressed: scanStatus.isScanning
+                                ? null
+                                : controller.rescanAll,
+                            icon: scanStatus.isScanning
+                                ? SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: accent,
+                                    ),
+                                  )
+                                : const Icon(Icons.refresh_rounded, size: 18),
+                            label: Text(
+                              scanStatus.isScanning ? 'Scanning…' : 'Rescan All',
+                            ),
                           ),
                         ),
                       ],
@@ -116,20 +123,23 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const Divider(height: 1, color: VellumPalette.hairline),
                 SwitchListTile(
+                  contentPadding: const EdgeInsets.fromLTRB(16, 6, 12, 10),
                   title: const Text('Clean series prefixes in titles'),
-                  subtitle: const Text(
-                    'Separates series prefixes into a badge without editing files. Rescan after changing.',
-                    style: TextStyle(
-                      color: VellumPalette.textSecondary,
-                      fontSize: 12,
+                  subtitle: const Padding(
+                    padding: EdgeInsets.only(top: 2),
+                    child: Text(
+                      'Separates series prefixes into a badge without editing files. Rescan after changing.',
+                      style: TextStyle(
+                        color: VellumPalette.textSecondary,
+                        fontSize: 12,
+                        height: 1.35,
+                      ),
                     ),
                   ),
                   value: settings.cleanAlbumPrefixes,
-                  onChanged: (val) async {
-                    await ref.read(settingsProvider.notifier).updateSettings(
-                          settings.copyWith(cleanAlbumPrefixes: val),
-                        );
-                  },
+                  onChanged: (val) => ref
+                      .read(settingsProvider.notifier)
+                      .patch((s) => s.copyWith(cleanAlbumPrefixes: val)),
                 ),
               ],
             ),
@@ -137,42 +147,60 @@ class SettingsScreen extends ConsumerWidget {
           const SizedBox(height: 24),
           const _SectionHeader('ACCENT COLOR'),
           _SettingsCard(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: VellumPalette.accents.entries.map((entry) {
                 final selected =
                     VellumPalette.normalizeAccentKey(settings.accentPreset) ==
                         entry.key;
-                return Semantics(
-                  button: true,
-                  selected: selected,
-                  label: entry.key,
-                  child: Container(
-                    width: 42,
-                    height: 42,
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: selected
-                            ? VellumPalette.textPrimary
-                            : Colors.transparent,
-                        width: 2,
-                      ),
-                    ),
-                    child: Material(
-                      color: entry.value,
-                      shape: const CircleBorder(),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () {
-                          ref.read(settingsProvider.notifier).updateSettings(
-                                settings.copyWith(accentPreset: entry.key),
-                              );
-                        },
-                        child: const SizedBox.expand(),
+                return Expanded(
+                  child: Center(
+                    child: Semantics(
+                      button: true,
+                      selected: selected,
+                      label: entry.key,
+                      child: SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: InkResponse(
+                          radius: 24,
+                          onTap: () => ref.read(settingsProvider.notifier).patch(
+                                (s) => s.copyWith(accentPreset: entry.key),
+                              ),
+                          child: Center(
+                            child: Container(
+                              width: 38,
+                              height: 38,
+                              padding: const EdgeInsets.all(3),
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: selected
+                                      ? VellumPalette.textPrimary
+                                      : Colors.transparent,
+                                  width: 2,
+                                ),
+                              ),
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: entry.value,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: selected
+                                    ? const Center(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: Colors.white,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: SizedBox(width: 6, height: 6),
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -220,10 +248,10 @@ class _SectionHeader extends StatelessWidget {
       padding: const EdgeInsets.only(left: 4, bottom: 8),
       child: Text(
         title,
-        style: const TextStyle(
+        style: vellumDisplayStyle.copyWith(
           color: VellumPalette.textMuted,
-          fontSize: 11.5,
-          fontWeight: FontWeight.w600,
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
           letterSpacing: 1.3,
         ),
       ),
@@ -248,71 +276,49 @@ class _SkipIntervalsRow extends StatefulWidget {
   State<_SkipIntervalsRow> createState() => _SkipIntervalsRowState();
 }
 
-class _SkipIntervalsRowState extends State<_SkipIntervalsRow> {
-  late final TextEditingController _backController;
-  late final TextEditingController _forwardController;
-  late final FocusNode _backFocus;
-  late final FocusNode _forwardFocus;
-
-  @override
-  void initState() {
-    super.initState();
-    _backController =
-        TextEditingController(text: widget.skipBackSeconds.toString());
-    _forwardController =
-        TextEditingController(text: widget.skipForwardSeconds.toString());
-    _backFocus = FocusNode()..addListener(() => _onFocusChange(isForward: false));
-    _forwardFocus = FocusNode()
-      ..addListener(() => _onFocusChange(isForward: true));
+class _NumericFieldBinding {
+  _NumericFieldBinding({
+    required int initialValue,
+    required this.min,
+    required this.max,
+    required this.onSave,
+  })  : _savedValue = initialValue,
+        controller = TextEditingController(text: initialValue.toString()) {
+    focusNode = FocusNode()..addListener(_onFocusChange);
   }
 
-  @override
-  void didUpdateWidget(covariant _SkipIntervalsRow oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!_backFocus.hasFocus &&
-        int.tryParse(_backController.text) != widget.skipBackSeconds) {
-      _backController.text = widget.skipBackSeconds.toString();
-    }
-    if (!_forwardFocus.hasFocus &&
-        int.tryParse(_forwardController.text) != widget.skipForwardSeconds) {
-      _forwardController.text = widget.skipForwardSeconds.toString();
+  final int min;
+  final int max;
+  final ValueChanged<int> onSave;
+  final TextEditingController controller;
+  late final FocusNode focusNode;
+  int _savedValue;
+
+  void syncFromWidget(int latestValue) {
+    _savedValue = latestValue;
+    if (!focusNode.hasFocus && int.tryParse(controller.text) != latestValue) {
+      controller.text = latestValue.toString();
     }
   }
 
-  @override
-  void dispose() {
-    _backFocus.dispose();
-    _forwardFocus.dispose();
-    _backController.dispose();
-    _forwardController.dispose();
-    super.dispose();
-  }
-
-  void _onFocusChange({required bool isForward}) {
-    final focus = isForward ? _forwardFocus : _backFocus;
-    if (!focus.hasFocus) {
-      _commitField(isForward: isForward);
+  void _onFocusChange() {
+    if (!focusNode.hasFocus) {
+      commit();
     }
   }
 
-  void _handleChanged(String raw, {required bool isForward}) {
+  void handleChanged(String raw) {
     final parsed = int.tryParse(raw);
-    if (parsed == null || parsed < 1) return;
-    final clamped = parsed.clamp(1, 999);
-    if (isForward) {
-      widget.onForwardChanged(clamped);
-    } else {
-      widget.onBackChanged(clamped);
-    }
+    if (parsed == null || parsed < min) return;
+    final clamped = parsed.clamp(min, max);
+    _savedValue = clamped;
+    onSave(clamped);
   }
 
-  void _commitField({required bool isForward}) {
-    final controller = isForward ? _forwardController : _backController;
-    final currentSaved =
-        isForward ? widget.skipForwardSeconds : widget.skipBackSeconds;
+  void commit() {
     final parsed = int.tryParse(controller.text);
     final valid =
-        (parsed == null || parsed < 1) ? currentSaved : parsed.clamp(1, 999);
+        (parsed == null || parsed < min) ? _savedValue : parsed.clamp(min, max);
     final normalized = valid.toString();
     if (controller.text != normalized) {
       controller.value = TextEditingValue(
@@ -320,13 +326,51 @@ class _SkipIntervalsRowState extends State<_SkipIntervalsRow> {
         selection: TextSelection.collapsed(offset: normalized.length),
       );
     }
-    if (valid != currentSaved) {
-      if (isForward) {
-        widget.onForwardChanged(valid);
-      } else {
-        widget.onBackChanged(valid);
-      }
+    if (valid != _savedValue) {
+      _savedValue = valid;
+      onSave(valid);
     }
+  }
+
+  void dispose() {
+    focusNode.dispose();
+    controller.dispose();
+  }
+}
+
+class _SkipIntervalsRowState extends State<_SkipIntervalsRow> {
+  late final _NumericFieldBinding _back;
+  late final _NumericFieldBinding _forward;
+
+  @override
+  void initState() {
+    super.initState();
+    _back = _NumericFieldBinding(
+      initialValue: widget.skipBackSeconds,
+      min: 1,
+      max: 999,
+      onSave: (sec) => widget.onBackChanged(sec),
+    );
+    _forward = _NumericFieldBinding(
+      initialValue: widget.skipForwardSeconds,
+      min: 1,
+      max: 999,
+      onSave: (sec) => widget.onForwardChanged(sec),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _SkipIntervalsRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _back.syncFromWidget(widget.skipBackSeconds);
+    _forward.syncFromWidget(widget.skipForwardSeconds);
+  }
+
+  @override
+  void dispose() {
+    _back.dispose();
+    _forward.dispose();
+    super.dispose();
   }
 
   @override
@@ -334,106 +378,34 @@ class _SkipIntervalsRowState extends State<_SkipIntervalsRow> {
     return Row(
       children: [
         Expanded(
-          child: _SkipSecondsField(
+          child: VellumNumericField(
             label: 'Skip Back',
-            icon: Icons.replay_rounded,
-            controller: _backController,
-            focusNode: _backFocus,
-            onChanged: (val) => _handleChanged(val, isForward: false),
-            onSubmitted: () => _commitField(isForward: false),
+            leading: const SkipArrowIcon(
+              isForward: false,
+              size: 16,
+              color: VellumPalette.textSecondary,
+            ),
+            suffixText: 'sec',
+            controller: _back.controller,
+            focusNode: _back.focusNode,
+            onChanged: _back.handleChanged,
+            onSubmitted: _back.commit,
           ),
         ),
         const SizedBox(width: 12),
         Expanded(
-          child: _SkipSecondsField(
+          child: VellumNumericField(
             label: 'Skip Forward',
-            icon: Icons.rotate_right_rounded,
-            controller: _forwardController,
-            focusNode: _forwardFocus,
-            onChanged: (val) => _handleChanged(val, isForward: true),
-            onSubmitted: () => _commitField(isForward: true),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _SkipSecondsField extends StatelessWidget {
-  const _SkipSecondsField({
-    required this.label,
-    required this.icon,
-    required this.controller,
-    required this.focusNode,
-    required this.onChanged,
-    required this.onSubmitted,
-  });
-
-  final String label;
-  final IconData icon;
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final ValueChanged<String> onChanged;
-  final VoidCallback onSubmitted;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = Theme.of(context).colorScheme.primary;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(icon, size: 15, color: VellumPalette.textSecondary),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: const TextStyle(
-                color: VellumPalette.textSecondary,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w500,
-              ),
+            leading: const SkipArrowIcon(
+              isForward: true,
+              size: 16,
+              color: VellumPalette.textSecondary,
             ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: controller,
-          focusNode: focusNode,
-          keyboardType: TextInputType.number,
-          textInputAction: TextInputAction.done,
-          inputFormatters: [
-            FilteringTextInputFormatter.digitsOnly,
-            LengthLimitingTextInputFormatter(3),
-          ],
-          style: vellumTabularStyle.copyWith(
-            color: VellumPalette.textPrimary,
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-          ),
-          onChanged: onChanged,
-          onSubmitted: (_) => onSubmitted(),
-          onTapOutside: (_) => FocusScope.of(context).unfocus(),
-          decoration: InputDecoration(
-            filled: true,
-            fillColor: VellumPalette.bg,
-            isDense: true,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             suffixText: 'sec',
-            suffixStyle: const TextStyle(
-              color: VellumPalette.textMuted,
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: const BorderSide(color: VellumPalette.hairline),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide(color: accent, width: 1.5),
-            ),
+            controller: _forward.controller,
+            focusNode: _forward.focusNode,
+            onChanged: _forward.handleChanged,
+            onSubmitted: _forward.commit,
           ),
         ),
       ],

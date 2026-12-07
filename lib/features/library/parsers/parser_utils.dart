@@ -22,6 +22,8 @@ class ExtractedAudioMetadata {
     this.albumArtist,
     this.composer,
     this.narrator,
+    this.seriesName,
+    this.seriesIndex,
     this.trackNumber,
     this.discNumber,
     this.durationMs = 0,
@@ -36,6 +38,8 @@ class ExtractedAudioMetadata {
   final String? albumArtist;
   final String? composer;
   final String? narrator;
+  final String? seriesName;
+  final String? seriesIndex;
   final int? trackNumber;
   final int? discNumber;
   final int durationMs;
@@ -53,32 +57,6 @@ class ByteCursor {
 
   int get remaining => bytes.length - offset;
   bool get isAtEnd => offset >= bytes.length;
-
-  int readUint8() {
-    if (offset >= bytes.length) return 0;
-    return bytes[offset++];
-  }
-
-  int readUint16BE() {
-    if (remaining < 2) {
-      offset = bytes.length;
-      return 0;
-    }
-    final v = (bytes[offset] << 8) | bytes[offset + 1];
-    offset += 2;
-    return v;
-  }
-
-  int readUint24BE() {
-    if (remaining < 3) {
-      offset = bytes.length;
-      return 0;
-    }
-    final v =
-        (bytes[offset] << 16) | (bytes[offset + 1] << 8) | bytes[offset + 2];
-    offset += 3;
-    return v;
-  }
 
   int readUint32BE() {
     if (remaining < 4) {
@@ -106,16 +84,6 @@ class ByteCursor {
     return v;
   }
 
-  int readUint64BE() {
-    if (remaining < 8) {
-      offset = bytes.length;
-      return 0;
-    }
-    final hi = readUint32BE();
-    final lo = readUint32BE();
-    return (hi << 32) | lo;
-  }
-
   int readUint64LE() {
     if (remaining < 8) {
       offset = bytes.length;
@@ -123,6 +91,7 @@ class ByteCursor {
     }
     final lo = readUint32LE();
     final hi = readUint32LE();
+    if (hi > 0x7FFFFFFF) return 0x7FFFFFFFFFFFFFFF;
     return (hi << 32) | lo;
   }
 
@@ -161,6 +130,7 @@ int readUint64BEAt(Uint8List b, int offset) {
   if (offset + 8 > b.length) return 0;
   final hi = readUint32BEAt(b, offset);
   final lo = readUint32BEAt(b, offset + 4);
+  if (hi > 0x7FFFFFFF) return 0x7FFFFFFFFFFFFFFF;
   return (hi << 32) | lo;
 }
 
@@ -182,7 +152,12 @@ String decodeId3Text(int encodingByte, Uint8List payload) {
       decoded = utf8.decode(payload, allowMalformed: true);
       break;
   }
-  return decoded.replaceAll('\u0000', '').trim();
+  final parts = decoded
+      .split('\u0000')
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+  return parts.join(', ');
 }
 
 String _decodeUtf16WithBom(Uint8List data) {
@@ -202,7 +177,6 @@ String _decodeUtf16(Uint8List data, {required bool littleEndian}) {
     final unit = littleEndian
         ? (data[i] | (data[i + 1] << 8))
         : ((data[i] << 8) | data[i + 1]);
-    if (unit == 0) break;
     units.add(unit);
   }
   return String.fromCharCodes(units);
@@ -214,7 +188,7 @@ int? parseLeadingNumber(String? raw) {
   return int.tryParse(part);
 }
 
-String? imageExtensionFromMimeOrBytes(String? mime, Uint8List bytes) {
+String imageExtensionFromMimeOrBytes(String? mime, Uint8List bytes) {
   final lower = (mime ?? '').toLowerCase();
   if (lower.contains('png')) return 'png';
   if (lower.contains('webp')) return 'webp';
@@ -227,8 +201,14 @@ String? imageExtensionFromMimeOrBytes(String? mime, Uint8List bytes) {
       return 'jpg';
     }
     if (bytes.length >= 12 &&
-        ascii.decode(bytes.sublist(0, 4), allowInvalid: true) == 'RIFF' &&
-        ascii.decode(bytes.sublist(8, 12), allowInvalid: true) == 'WEBP') {
+        bytes[0] == 0x52 && // 'R'
+        bytes[1] == 0x49 && // 'I'
+        bytes[2] == 0x46 && // 'F'
+        bytes[3] == 0x46 && // 'F'
+        bytes[8] == 0x57 && // 'W'
+        bytes[9] == 0x45 && // 'E'
+        bytes[10] == 0x42 && // 'B'
+        bytes[11] == 0x50) { // 'P'
       return 'webp';
     }
   }
@@ -238,13 +218,83 @@ String? imageExtensionFromMimeOrBytes(String? mime, Uint8List bytes) {
 Future<Uint8List> readFileSlice(
   RandomAccessFile raf,
   int position,
-  int length,
-) async {
-  final fileLen = await raf.length();
+  int length, {
+  int? fileLength,
+}) async {
+  final fileLen = fileLength ?? await raf.length();
   if (position < 0 || position >= fileLen || length <= 0) {
     return Uint8List(0);
   }
   final toRead = position + length > fileLen ? fileLen - position : length;
   await raf.setPosition(position);
   return raf.read(toRead);
+}
+
+/// Computes sequential [ExtractedChapter.durationMs] values from chapter
+/// start offsets and [totalDurationMs], sorting stably by timestamp.
+List<ExtractedChapter> finalizeChapterDurations(
+  List<(int startMs, String title)> raw,
+  int totalDurationMs,
+) {
+  if (raw.isEmpty) return const [];
+  final indexed = [
+    for (var i = 0; i < raw.length; i++) (raw[i].$1, i, raw[i].$2),
+  ]..sort((a, b) {
+      final cmp = a.$1.compareTo(b.$1);
+      return cmp != 0 ? cmp : a.$2.compareTo(b.$2);
+    });
+
+  final chapters = <ExtractedChapter>[];
+  for (var i = 0; i < indexed.length; i++) {
+    final start = indexed[i].$1 < 0 ? 0 : indexed[i].$1;
+    final rawEnd =
+        i + 1 < indexed.length ? indexed[i + 1].$1 : totalDurationMs;
+    final duration = rawEnd > start ? rawEnd - start : 0;
+    chapters.add(
+      ExtractedChapter(
+        title: indexed[i].$3,
+        startOffsetMs: start,
+        durationMs: duration,
+      ),
+    );
+  }
+  return chapters;
+}
+
+/// Routes common custom tag keys (narrator, author, series name/index) uniformly.
+void applyCustomTag(
+  String rawKey,
+  String rawValue, {
+  required void Function(String) onNarrator,
+  required void Function(String) onAuthor,
+  required void Function(String) onSeriesName,
+  required void Function(String) onSeriesIndex,
+}) {
+  final key = rawKey.trim().toLowerCase();
+  final val = rawValue.trim();
+  if (key.isEmpty || val.isEmpty) return;
+  switch (key) {
+    case 'narrator':
+    case 'reader':
+    case 'read by':
+      onNarrator(val);
+    case 'author':
+      onAuthor(val);
+    case 'series':
+    case 'seriesname':
+    case 'series_name':
+    case 'series-name':
+    case 'series name':
+      onSeriesName(val);
+    case 'seriespart':
+    case 'series_part':
+    case 'series-part':
+    case 'series part':
+    case 'seriesindex':
+    case 'series_index':
+    case 'series-index':
+    case 'series index':
+    case 'series#':
+      onSeriesIndex(val);
+  }
 }

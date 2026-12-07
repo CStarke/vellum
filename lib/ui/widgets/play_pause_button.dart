@@ -2,8 +2,6 @@ import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../theme/vellum_theme.dart';
-
 /// Play/Pause button with a rounded triangle-to-bars morph and
 /// circle-to-rounded-square shape transition.
 class PlayPauseButton extends StatefulWidget {
@@ -88,18 +86,21 @@ class _PlayPauseButtonState extends State<PlayPauseButton>
 
   @override
   Widget build(BuildContext context) {
-    final accent = Theme.of(context).colorScheme.primary;
+    final colorScheme = Theme.of(context).colorScheme;
+    final accent = colorScheme.primary;
+    final onAccent = colorScheme.onPrimary;
     final curved = _ensureCurved();
     final hitSize = widget.size < 48 ? 48.0 : widget.size;
 
     return Semantics(
       button: true,
+      enabled: !widget.isLoading,
       label: widget.isPlaying ? 'Pause' : 'Play',
       child: Tooltip(
         message: widget.isPlaying ? 'Pause' : 'Play',
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
+          onTap: widget.isLoading ? null : widget.onTap,
           child: SizedBox(
             width: hitSize,
             height: hitSize,
@@ -125,16 +126,16 @@ class _PlayPauseButtonState extends State<PlayPauseButton>
                           ? SizedBox(
                               width: widget.iconSize * 0.66,
                               height: widget.iconSize * 0.66,
-                              child: const CircularProgressIndicator(
+                              child: CircularProgressIndicator(
                                 strokeWidth: 2.5,
-                                color: VellumPalette.bg,
+                                color: onAccent,
                               ),
                             )
                           : CustomPaint(
                               size: Size.square(widget.iconSize),
                               painter: _RoundedPlayPausePainter(
                                 progress: progress,
-                                color: VellumPalette.bg,
+                                color: onAccent,
                               ),
                             ),
                     ),

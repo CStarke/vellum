@@ -10,70 +10,105 @@ Future<String?> showBookmarkNoteDialog(
   String initialNote = '',
   bool isEditing = false,
 }) {
-  final controller = TextEditingController(text: initialNote);
   return showDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (_) => _BookmarkNoteDialog(
+      chapterTitle: chapterTitle,
+      positionInChapterMs: positionInChapterMs,
+      initialNote: initialNote,
+      isEditing: isEditing,
+    ),
+  );
+}
+
+class _BookmarkNoteDialog extends StatefulWidget {
+  const _BookmarkNoteDialog({
+    required this.chapterTitle,
+    required this.positionInChapterMs,
+    required this.initialNote,
+    required this.isEditing,
+  });
+
+  final String chapterTitle;
+  final int positionInChapterMs;
+  final String initialNote;
+  final bool isEditing;
+
+  @override
+  State<_BookmarkNoteDialog> createState() => _BookmarkNoteDialogState();
+}
+
+class _BookmarkNoteDialogState extends State<_BookmarkNoteDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialNote);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: Text(
-        isEditing ? 'Edit Bookmark' : 'Add Bookmark',
+        widget.isEditing ? 'Edit Bookmark' : 'Add Bookmark',
         style: vellumDisplayStyle.copyWith(
           fontSize: 21,
           fontWeight: FontWeight.w700,
         ),
       ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: VellumPalette.surface,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: VellumPalette.hairline),
-            ),
-            child: Text(
-              '$chapterTitle  •  ${formatDuration(positionInChapterMs)}',
-              style: vellumTabularStyle.copyWith(
-                color: VellumPalette.textSecondary,
-                fontSize: 12,
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: VellumPalette.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: VellumPalette.hairline),
+              ),
+              child: Text(
+                '${widget.chapterTitle}  •  ${formatDuration(widget.positionInChapterMs)}',
+                style: vellumTabularStyle.copyWith(
+                  color: VellumPalette.textSecondary,
+                  fontSize: 12,
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: controller,
-            autofocus: true,
-            maxLines: 3,
-            minLines: 2,
-            textCapitalization: TextCapitalization.sentences,
-            decoration: InputDecoration(
-              hintText: 'Optional note',
-              hintStyle: const TextStyle(color: VellumPalette.textMuted),
-              filled: true,
-              fillColor: VellumPalette.bg,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: VellumPalette.hairline),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: VellumPalette.hairline),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              maxLines: 3,
+              minLines: 2,
+              textCapitalization: TextCapitalization.sentences,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (text) => Navigator.of(context).pop(text),
+              decoration: const InputDecoration(
+                hintText: 'Optional note',
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(ctx).pop(),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(ctx).pop(controller.text),
-          child: Text(isEditing ? 'Save' : 'Bookmark'),
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: Text(widget.isEditing ? 'Save' : 'Bookmark'),
         ),
       ],
-    ),
-  );
+    );
+  }
 }

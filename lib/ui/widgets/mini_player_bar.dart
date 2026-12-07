@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
+import '../../features/player/sleep_timer.dart';
 import '../../features/player/vellum_audio_handler.dart';
 import '../../state/vellum_providers.dart';
 import '../screens/now_playing_screen.dart';
@@ -19,12 +21,16 @@ class MiniPlayerBar extends ConsumerStatefulWidget {
 
 class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
   ProviderSubscription<AsyncValue<ActivePlaybackSnapshot>>? _snapSub;
+  ProviderSubscription<AsyncValue<SleepTimerState>>? _sleepTimerSub;
   ActivePlaybackSnapshot? _snapshot;
+  SleepTimerState _sleepTimer = const SleepTimerState.off();
 
   @override
   void initState() {
     super.initState();
     _snapshot = ref.read(playbackSnapshotProvider).value;
+    _sleepTimer =
+        ref.read(sleepTimerProvider).value ?? const SleepTimerState.off();
     // Subscribe manually so Riverpod 3's TickerMode-based watch pausing does
     // not freeze MiniPlayerBar while covered by NowPlayingScreen.
     _snapSub = ref.listenManual<AsyncValue<ActivePlaybackSnapshot>>(
@@ -35,11 +41,20 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
         setState(() => _snapshot = value);
       },
     );
+    _sleepTimerSub = ref.listenManual<AsyncValue<SleepTimerState>>(
+      sleepTimerProvider,
+      (_, next) {
+        final value = next.value ?? const SleepTimerState.off();
+        if (!mounted || value == _sleepTimer) return;
+        setState(() => _sleepTimer = value);
+      },
+    );
   }
 
   @override
   void dispose() {
     _snapSub?.close();
+    _sleepTimerSub?.close();
     super.dispose();
   }
 
@@ -51,7 +66,9 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
       return const SizedBox.shrink();
     }
 
-    final backSec = ref.watch(settingsProvider).value?.skipBackSeconds ?? 15;
+    final backSec = ref.watch(
+      settingsProvider.select((s) => s.value?.skipBackSeconds ?? 15),
+    );
     final accent = Theme.of(context).colorScheme.primary;
     final currentChapter = snap.currentChapter;
     final chapterLabel = currentChapter == null
@@ -78,43 +95,40 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
               ),
             ],
           ),
-          child: Material(
-            color: VellumPalette.surfaceElevated,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: VellumPalette.hairline),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: InkWell(
-                        splashFactory: NoSplash.splashFactory,
-                        overlayColor: const WidgetStatePropertyAll(
-                          Colors.transparent,
-                        ),
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => const NowPlayingScreen(),
-                            ),
-                          );
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
-                          child: Row(
-                            children: [
-                              SizedBox(
-                                width: 44,
-                                height: 44,
-                                child: BookCover(
-                                  book: bookDetails.book,
-                                  borderRadius: 8,
+          child: GestureDetector(
+            onVerticalDragEnd: (details) {
+              if ((details.primaryVelocity ?? 0) < -240) {
+                openNowPlayingScreen(context);
+              }
+            },
+            child: Material(
+              color: VellumPalette.surfaceElevated,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: const BorderSide(color: VellumPalette.hairline),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: VellumNoSplashInkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () => openNowPlayingScreen(context),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: BookCover(
+                                    book: bookDetails.book,
+                                    borderRadius: 8,
+                                  ),
                                 ),
-                              ),
                               const SizedBox(width: 12),
                               Expanded(
                                 child: Column(
@@ -131,15 +145,57 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
                                         fontSize: 14,
                                       ),
                                     ),
-                                    if (chapterLabel.isNotEmpty)
-                                      Text(
-                                        chapterLabel,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: VellumPalette.textSecondary,
-                                          fontSize: 12,
-                                        ),
+                                    if (chapterLabel.isNotEmpty ||
+                                        _sleepTimer.isActive)
+                                      Row(
+                                        children: [
+                                          if (chapterLabel.isNotEmpty)
+                                            Flexible(
+                                              child: Text(
+                                                chapterLabel,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  color: VellumPalette
+                                                      .textSecondary,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                            ),
+                                          if (_sleepTimer.isActive) ...[
+                                            if (chapterLabel.isNotEmpty)
+                                              const Text(
+                                                '  •  ',
+                                                style: TextStyle(
+                                                  color:
+                                                      VellumPalette.textMuted,
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            Icon(
+                                              Icons.bedtime_rounded,
+                                              size: 11.5,
+                                              color: accent,
+                                            ),
+                                            const SizedBox(width: 3),
+                                            Text(
+                                              _sleepTimer.mode ==
+                                                      SleepTimerMode
+                                                          .endOfChapter
+                                                  ? 'Ch end'
+                                                  : formatDuration(
+                                                      _sleepTimer.remaining
+                                                          .inMilliseconds,
+                                                    ),
+                                              style: vellumTabularStyle
+                                                  .copyWith(
+                                                color: accent,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                       ),
                                   ],
                                 ),
@@ -180,6 +236,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

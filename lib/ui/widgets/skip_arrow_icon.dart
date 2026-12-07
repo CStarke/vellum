@@ -17,7 +17,7 @@ double doubleBezierPulse(double t, {double peakAt = 0.45}) {
 class SkipArrowIcon extends StatelessWidget {
   const SkipArrowIcon({
     super.key,
-    required this.seconds,
+    this.seconds,
     required this.isForward,
     this.arrowTurns = 0,
     this.spinDuration = const Duration(milliseconds: 500),
@@ -26,7 +26,7 @@ class SkipArrowIcon extends StatelessWidget {
     this.color = VellumPalette.textPrimary,
   });
 
-  final int seconds;
+  final int? seconds;
   final bool isForward;
   final double arrowTurns;
   final Duration spinDuration;
@@ -58,15 +58,22 @@ class SkipArrowIcon extends StatelessWidget {
               ),
             ),
           ),
-          Text(
-            '$seconds',
-            style: vellumTabularStyle.copyWith(
-              fontSize: fontSize,
-              fontWeight: FontWeight.w700,
-              color: color,
-              height: 1,
+          if (seconds != null)
+            Padding(
+              padding: EdgeInsets.all(size * 0.24),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  '$seconds',
+                  style: vellumTabularStyle.copyWith(
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                    height: 1,
+                  ),
+                ),
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -81,6 +88,85 @@ ButtonStyle noOverlayIconButtonStyle({MaterialTapTargetSize? tapTargetSize}) =>
       overlayColor: Colors.transparent,
       splashFactory: NoSplash.splashFactory,
     );
+
+/// Reusable [IconButton] that plays a symmetric scale and optional horizontal
+/// nudge pulse on each tap.
+class VellumPulseButton extends StatefulWidget {
+  const VellumPulseButton({
+    super.key,
+    required this.tooltip,
+    required this.onTap,
+    required this.child,
+    this.duration = const Duration(milliseconds: 350),
+    this.maxScaleDelta = 0.14,
+    this.horizontalNudge = 0.0,
+    this.iconSize,
+    this.padding,
+    this.constraints,
+    this.tapTargetSize,
+  });
+
+  final String tooltip;
+  final VoidCallback onTap;
+  final Widget child;
+  final Duration duration;
+  final double maxScaleDelta;
+  final double horizontalNudge;
+  final double? iconSize;
+  final EdgeInsetsGeometry? padding;
+  final BoxConstraints? constraints;
+  final MaterialTapTargetSize? tapTargetSize;
+
+  @override
+  State<VellumPulseButton> createState() => _VellumPulseButtonState();
+}
+
+class _VellumPulseButtonState extends State<VellumPulseButton>
+    with SingleTickerProviderStateMixin {
+  AnimationController? _controller;
+  AnimationController get _pulse => _controller ??= AnimationController(
+        vsync: this,
+        duration: widget.duration,
+      );
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pulse = _pulse;
+    return IconButton(
+      tooltip: widget.tooltip,
+      iconSize: widget.iconSize,
+      padding: widget.padding,
+      constraints: widget.constraints,
+      style: noOverlayIconButtonStyle(tapTargetSize: widget.tapTargetSize),
+      onPressed: () {
+        pulse.forward(from: 0);
+        widget.onTap();
+      },
+      icon: AnimatedBuilder(
+        animation: pulse,
+        builder: (context, child) {
+          final curve = doubleBezierPulse(pulse.value);
+          final scale = 1.0 + widget.maxScaleDelta * curve;
+          Widget transformed = Transform.scale(scale: scale, child: child);
+          if (widget.horizontalNudge != 0) {
+            transformed = Transform.translate(
+              offset: Offset(widget.horizontalNudge * curve, 0),
+              child: transformed,
+            );
+          }
+          return transformed;
+        },
+        child: widget.child,
+      ),
+    );
+  }
+}
 
 /// Interactive skip-seconds [IconButton] that spins only the arrow and pulses
 /// the button scale on tap.
@@ -112,51 +198,30 @@ class SkipArrowButton extends StatefulWidget {
   State<SkipArrowButton> createState() => _SkipArrowButtonState();
 }
 
-class _SkipArrowButtonState extends State<SkipArrowButton>
-    with SingleTickerProviderStateMixin {
+class _SkipArrowButtonState extends State<SkipArrowButton> {
   static const _spinDuration = Duration(milliseconds: 500);
-
-  AnimationController? _pulseController;
-  AnimationController get _pulse => _pulseController ??= AnimationController(
-        vsync: this,
-        duration: _spinDuration,
-      );
   double _turns = 0;
 
   @override
-  void dispose() {
-    _pulseController?.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final pulse = _pulse;
-    return IconButton(
+    return VellumPulseButton(
       tooltip: '${widget.isForward ? 'Forward' : 'Back'} ${widget.seconds}s',
-      onPressed: () {
-        setState(() => _turns += widget.isForward ? 1.0 : -1.0);
-        pulse.forward(from: 0);
-        widget.onTap();
-      },
+      duration: _spinDuration,
       padding: widget.padding,
       constraints: widget.constraints,
-      style: noOverlayIconButtonStyle(tapTargetSize: widget.tapTargetSize),
-      icon: AnimatedBuilder(
-        animation: pulse,
-        builder: (context, child) {
-          final scale = 1.0 + 0.14 * doubleBezierPulse(pulse.value);
-          return Transform.scale(scale: scale, child: child);
-        },
-        child: SkipArrowIcon(
-          seconds: widget.seconds,
-          isForward: widget.isForward,
-          arrowTurns: _turns,
-          spinDuration: _spinDuration,
-          size: widget.size,
-          fontSize: widget.fontSize,
-          color: widget.color,
-        ),
+      tapTargetSize: widget.tapTargetSize,
+      onTap: () {
+        setState(() => _turns += widget.isForward ? 1.0 : -1.0);
+        widget.onTap();
+      },
+      child: SkipArrowIcon(
+        seconds: widget.seconds,
+        isForward: widget.isForward,
+        arrowTurns: _turns,
+        spinDuration: _spinDuration,
+        size: widget.size,
+        fontSize: widget.fontSize,
+        color: widget.color,
       ),
     );
   }

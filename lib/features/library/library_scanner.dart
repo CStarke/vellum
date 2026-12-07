@@ -9,6 +9,7 @@ import '../../core/models/audiobook.dart';
 import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
 import 'metadata_parser.dart';
+import 'parsers/parser_utils.dart' show finalizeChapterDurations;
 
 class ScanProgress {
   const ScanProgress({
@@ -18,6 +19,28 @@ class ScanProgress {
 
   final int booksFound;
   final String currentPath;
+}
+
+/// Writes [bytes] into [cacheDirPath] with a short content-hashed filename so
+/// artwork updates get a fresh path without manual image cache eviction.
+Future<String> writeCachedCoverBytes(
+  String cacheDirPath,
+  String bookId,
+  List<int> bytes,
+  String ext,
+) async {
+  final cacheDir = Directory(cacheDirPath);
+  if (!await cacheDir.exists()) {
+    await cacheDir.create(recursive: true);
+  }
+  final normalizedExt =
+      ext.startsWith('.') ? ext.toLowerCase() : '.${ext.toLowerCase()}';
+  final hash = sha1.convert(bytes).toString().substring(0, 8);
+  final target = File(p.join(cacheDir.path, '${bookId}_$hash$normalizedExt'));
+  if (!await target.exists()) {
+    await target.writeAsBytes(bytes, flush: true);
+  }
+  return target.path;
 }
 
 class LibraryScanner {
@@ -34,6 +57,31 @@ class LibraryScanner {
     r'^(cd|disc|disk|part|pt)\s*0*(\d+)$',
     caseSensitive: false,
   );
+  static final _nonAlphaNumRe = RegExp(r'[^\p{L}\p{N}]', unicode: true);
+
+  void _recordDiscoveredBook(
+    Set<String>? discoveredBookIds,
+    String bookId,
+    String currentPath,
+    void Function(ScanProgress)? onProgress,
+  ) {
+    if (discoveredBookIds == null) return;
+    discoveredBookIds.add(bookId);
+    onProgress?.call(
+      ScanProgress(
+        booksFound: discoveredBookIds.length,
+        currentPath: currentPath,
+      ),
+    );
+  }
+
+  String? _firstNonEmpty(Iterable<String?> values) {
+    for (final v in values) {
+      final trimmed = v?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) return trimmed;
+    }
+    return null;
+  }
 
   Future<int> scanRoot(
     LibraryRoot root, {
@@ -50,16 +98,24 @@ class LibraryScanner {
         ? const <String, ({String contentHash, String? coverPath})>{}
         : await db.getBookScanIndexForRoot(root.id);
     final discoveredBookIds = <String>{};
-    await _scanDirectory(
+    final ok = await _scanDirectory(
       dir,
       root: root,
+      isRootDir: true,
       cleanAlbumPrefixes: cleanAlbumPrefixes,
       existingIndex: existingIndex,
       discoveredBookIds: discoveredBookIds,
       onProgress: onProgress,
     );
+    if (!ok) {
+      throw FileSystemException(
+        'Could not list root library directory',
+        root.path,
+      );
+    }
 
     await db.deleteMissingBooksForRoot(root.id, discoveredBookIds);
+    await _pruneOrphanedCachedCovers();
     await db.updateLibraryRootScanned(
       root.id,
       DateTime.now().millisecondsSinceEpoch,
@@ -67,9 +123,151 @@ class LibraryScanner {
     return discoveredBookIds.length;
   }
 
-  Future<void> _scanDirectory(
+  /// Re-reads file tags and sidecar/embedded artwork for only [books], avoiding
+  /// a full root directory walk or wiping `content_hash`.
+  Future<void> reparseBooks(
+    List<BookWithDetails> books, {
+    required bool cleanAlbumPrefixes,
+  }) async {
+    for (final details in books) {
+      final book = details.book;
+      final seenPaths = <String>{};
+      final audioFiles = <File>[];
+      final discByPath = <String, int?>{};
+      for (final ch in details.chapters) {
+        if (seenPaths.add(ch.filePath)) {
+          final file = File(ch.filePath);
+          if (await file.exists()) {
+            audioFiles.add(file);
+            discByPath[ch.filePath] = ch.discNum;
+          }
+        }
+      }
+      if (audioFiles.isEmpty) continue;
+
+      final bookDir = Directory(book.folderPath);
+      final cueFiles = <File>[];
+      final imageFiles = <File>[];
+      var folderAudioCount = 0;
+      final imageDirs = {
+        bookDir.path,
+        for (final f in audioFiles) p.dirname(f.path),
+      };
+      for (final dirPath in imageDirs) {
+        try {
+          await for (final entity in Directory(dirPath).list(followLinks: false)) {
+            if (entity is! File) continue;
+            final ext = p.extension(entity.path).toLowerCase();
+            if (_imageExts.contains(ext)) {
+              imageFiles.add(entity);
+            } else if (dirPath == bookDir.path) {
+              if (ext == '.cue') {
+                cueFiles.add(entity);
+              } else if (AudioMetadataParser.isSupportedAudioFile(entity.path)) {
+                folderAudioCount++;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      final root = LibraryRoot(
+        id: book.rootId,
+        path: book.folderPath,
+        label: p.basename(book.folderPath),
+      );
+
+      if (book.formatKind == AudiobookFormat.cueSheet) {
+        File? matchingCue;
+        CueSheetData? cueData;
+        for (final cue in cueFiles) {
+          if (_stableId('${book.rootId}|cue|${cue.path}') == book.id) {
+            try {
+              cueData = await CueParser.parseFile(cue.path);
+              matchingCue = cue;
+            } catch (_) {}
+            break;
+          }
+        }
+        if (matchingCue != null && cueData != null) {
+          final pairedAudio = audioFiles.first;
+          final hash = await _computeContentHash(
+            [pairedAudio, matchingCue, ...imageFiles],
+            cleanAlbumPrefixes: cleanAlbumPrefixes,
+          );
+          await _saveCueBook(
+            rootId: book.rootId,
+            dir: bookDir,
+            cueFile: matchingCue,
+            initialCue: cueData,
+            pairedAudio: pairedAudio,
+            cueBookId: book.id,
+            cueContentHash: hash,
+            imageFiles: imageFiles,
+            cleanAlbumPrefixes: cleanAlbumPrefixes,
+            isSharedFolder: cueFiles.length > 1 || folderAudioCount > 1,
+          );
+          continue;
+        }
+      }
+
+      if (audioFiles.length == 1 && book.formatKind != AudiobookFormat.multiFile) {
+        final track = _ScannedTrack(
+          file: audioFiles.first,
+          meta: await AudioMetadataParser.parseFile(audioFiles.first.path),
+        );
+        await _saveSingleFileBook(
+          root: root,
+          bookDir: bookDir,
+          track: track,
+          bookIdOverride: book.id,
+          imageFiles: imageFiles,
+          cleanAlbumPrefixes: cleanAlbumPrefixes,
+          isSharedFolder: folderAudioCount > 1,
+        );
+      } else {
+        final tracks = [
+          for (final file in audioFiles)
+            _ScannedTrack(
+              file: file,
+              meta: await AudioMetadataParser.parseFile(file.path),
+              discOverride: discByPath[file.path],
+            ),
+        ];
+        await _saveMultiFileBook(
+          root: root,
+          bookDir: bookDir,
+          tracks: tracks,
+          bookIdOverride: book.id,
+          imageFiles: imageFiles,
+          cleanAlbumPrefixes: cleanAlbumPrefixes,
+          isSharedFolder: folderAudioCount > audioFiles.length,
+        );
+      }
+    }
+
+    await _pruneOrphanedCachedCovers();
+  }
+
+  Future<void> _pruneOrphanedCachedCovers() async {
+    final cacheDir = Directory(coverCacheDirPath);
+    if (!await cacheDir.exists()) return;
+    final activeCoverPaths = await db.getAllBookCoverPaths();
+    try {
+      await for (final entity in cacheDir.list(followLinks: false)) {
+        if (entity is File && !activeCoverPaths.contains(entity.path)) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _scanDirectory(
     Directory dir, {
     required LibraryRoot root,
+    bool isRootDir = false,
     required bool cleanAlbumPrefixes,
     required Map<String, ({String contentHash, String? coverPath})>
         existingIndex,
@@ -80,7 +278,7 @@ class LibraryScanner {
     try {
       entries = await dir.list(followLinks: false).toList();
     } catch (_) {
-      return;
+      return !isRootDir;
     }
 
     final audioFiles = <File>[];
@@ -110,10 +308,16 @@ class LibraryScanner {
 
     // 1. Handle .cue sheet paired books first
     for (final cueFile in cueFiles) {
-      final cueData = await CueParser.parseFile(cueFile.path);
+      CueSheetData initialCue;
+      try {
+        initialCue = await CueParser.parseFile(cueFile.path);
+      } catch (_) {
+        continue;
+      }
       File? pairedAudio;
-      if (cueData.targetAudioFileName != null) {
-        final candidate = File(p.join(dir.path, cueData.targetAudioFileName!));
+      if (initialCue.targetAudioFileName != null) {
+        final candidate =
+            File(p.join(dir.path, initialCue.targetAudioFileName!));
         if (await candidate.exists()) {
           pairedAudio = candidate;
         }
@@ -136,90 +340,31 @@ class LibraryScanner {
         cleanAlbumPrefixes: cleanAlbumPrefixes,
       );
       if (await _canSkipBook(cueBookId, cueContentHash, existingIndex)) {
-        discoveredBookIds.add(cueBookId);
-        onProgress?.call(
-          ScanProgress(
-            booksFound: discoveredBookIds.length,
-            currentPath: p.basenameWithoutExtension(cueFile.path),
-          ),
+        _recordDiscoveredBook(
+          discoveredBookIds,
+          cueBookId,
+          p.basenameWithoutExtension(cueFile.path),
+          onProgress,
         );
         continue;
       }
 
       final meta = await AudioMetadataParser.parseFile(pairedAudio.path);
-      final finalCue = await CueParser.parseFile(
-        cueFile.path,
-        totalAudioDurationMs: meta.durationMs,
+      await _saveCueBook(
+        rootId: root.id,
+        dir: dir,
+        cueFile: cueFile,
+        initialCue: initialCue,
+        pairedAudio: pairedAudio,
+        cueBookId: cueBookId,
+        cueContentHash: cueContentHash,
+        imageFiles: imageFiles,
+        cleanAlbumPrefixes: cleanAlbumPrefixes,
+        isSharedFolder: cueFiles.length > 1 || audioFiles.length > 1,
+        discoveredBookIds: discoveredBookIds,
+        onProgress: onProgress,
+        parsedMeta: meta,
       );
-
-      if (finalCue.chapters.isNotEmpty) {
-        final rawAlbum = finalCue.albumTitle ??
-            meta.album ??
-            p.basenameWithoutExtension(pairedAudio.path);
-        final parsed =
-            parseBookTitle(rawAlbum, cleanPrefixes: cleanAlbumPrefixes);
-        final coverPath = await _resolveCover(
-          bookId: cueBookId,
-          rawAlbum: rawAlbum,
-          displayTitle: parsed.displayTitle,
-          folderName: p.basename(dir.path),
-          audioStem: p.basenameWithoutExtension(pairedAudio.path),
-          imageFiles: imageFiles,
-          embeddedBytes: meta.coverBytes,
-          embeddedExt: meta.coverExtension,
-          isSharedFolder: cueFiles.length > 1 || audioFiles.length > 1,
-        );
-
-        final totalMs = meta.durationMs > 0
-            ? meta.durationMs
-            : finalCue.chapters.fold<int>(0, (s, c) => s + c.durationMs);
-        final chapters = [
-          for (var i = 0; i < finalCue.chapters.length; i++)
-            Chapter(
-              id: _stableId('$cueBookId|ch|$i'),
-              bookId: cueBookId,
-              indexNum: i,
-              title: finalCue.chapters[i].title,
-              filePath: pairedAudio.path,
-              startOffsetMs: finalCue.chapters[i].startOffsetMs,
-              durationMs: finalCue.chapters[i].durationMs,
-              trackNum: i + 1,
-            ),
-        ];
-
-        final credits = _resolveCredits(
-          albumArtist: meta.albumArtist,
-          artist: meta.artist,
-          composer: meta.composer,
-          explicitNarrator: meta.narrator,
-          cuePerformer: finalCue.performer,
-        );
-
-        final book = Book(
-          id: cueBookId,
-          rootId: root.id,
-          rawAlbum: rawAlbum,
-          displayTitle: parsed.displayTitle,
-          author: credits.author,
-          narrator: credits.narrator,
-          seriesName: parsed.seriesName,
-          seriesIndex: parsed.seriesIndex,
-          folderPath: dir.path,
-          coverPath: coverPath,
-          totalDurationMs: totalMs,
-          formatKind: AudiobookFormat.cueSheet,
-          contentHash: cueContentHash,
-          addedAtMs: DateTime.now().millisecondsSinceEpoch,
-        );
-        await db.upsertScannedBook(book, chapters);
-        discoveredBookIds.add(cueBookId);
-        onProgress?.call(
-          ScanProgress(
-            booksFound: discoveredBookIds.length,
-            currentPath: book.displayTitle,
-          ),
-        );
-      }
     }
 
     // 2. Check if subdirectories are disc folders (CD1, CD2, Disc 1, etc.)
@@ -237,7 +382,9 @@ class LibraryScanner {
         .where((f) => !consumedAudioPaths.contains(f.path))
         .toList();
 
-    if (discDirs.isNotEmpty && remainingAudio.isEmpty) {
+    final hasCueSibling = consumedAudioPaths.isNotEmpty;
+
+    if (discDirs.isNotEmpty && remainingAudio.isEmpty && !hasCueSibling) {
       // Collect multi-disc tracks into one book for this folder.
       discDirs.sort((a, b) => naturalCompare(p.basename(a.path), p.basename(b.path)));
       final discAudioEntries = <(File file, int? disc)>[];
@@ -246,16 +393,18 @@ class LibraryScanner {
       for (final discDir in discDirs) {
         final discMatch = _discDirRe.firstMatch(p.basename(discDir.path));
         final inferredDisc = int.tryParse(discMatch?.group(2) ?? '');
-        await for (final entity in discDir.list(followLinks: false)) {
-          if (entity is File) {
-            final ext = p.extension(entity.path).toLowerCase();
-            if (AudioMetadataParser.isSupportedAudioFile(entity.path)) {
-              discAudioEntries.add((entity, inferredDisc));
-            } else if (_imageExts.contains(ext)) {
-              discImages.add(entity);
+        try {
+          await for (final entity in discDir.list(followLinks: false)) {
+            if (entity is File) {
+              final ext = p.extension(entity.path).toLowerCase();
+              if (AudioMetadataParser.isSupportedAudioFile(entity.path)) {
+                discAudioEntries.add((entity, inferredDisc));
+              } else if (_imageExts.contains(ext)) {
+                discImages.add(entity);
+              }
             }
           }
-        }
+        } catch (_) {}
       }
 
       if (discAudioEntries.isNotEmpty) {
@@ -268,12 +417,11 @@ class LibraryScanner {
           cleanAlbumPrefixes: cleanAlbumPrefixes,
         );
         if (await _canSkipBook(discBookId, discHash, existingIndex)) {
-          discoveredBookIds.add(discBookId);
-          onProgress?.call(
-            ScanProgress(
-              booksFound: discoveredBookIds.length,
-              currentPath: p.basename(dir.path),
-            ),
+          _recordDiscoveredBook(
+            discoveredBookIds,
+            discBookId,
+            p.basename(dir.path),
+            onProgress,
           );
         } else {
           final multiDiscTracks = <_ScannedTrack>[];
@@ -314,12 +462,11 @@ class LibraryScanner {
 
       if (wholeFolderHash != null &&
           await _canSkipBook(dirBookId, wholeFolderHash, existingIndex)) {
-        discoveredBookIds.add(dirBookId);
-        onProgress?.call(
-          ScanProgress(
-            booksFound: discoveredBookIds.length,
-            currentPath: p.basename(dir.path),
-          ),
+        _recordDiscoveredBook(
+          discoveredBookIds,
+          dirBookId,
+          p.basename(dir.path),
+          onProgress,
         );
       } else if (remainingAudio.length == 1) {
         final file = remainingAudio.first;
@@ -329,12 +476,11 @@ class LibraryScanner {
           cleanAlbumPrefixes: cleanAlbumPrefixes,
         );
         if (await _canSkipBook(singleBookId, singleHash, existingIndex)) {
-          discoveredBookIds.add(singleBookId);
-          onProgress?.call(
-            ScanProgress(
-              booksFound: discoveredBookIds.length,
-              currentPath: p.basenameWithoutExtension(file.path),
-            ),
+          _recordDiscoveredBook(
+            discoveredBookIds,
+            singleBookId,
+            p.basenameWithoutExtension(file.path),
+            onProgress,
           );
         } else {
           final meta = await AudioMetadataParser.parseFile(file.path);
@@ -345,7 +491,7 @@ class LibraryScanner {
             imageFiles: imageFiles,
             cleanAlbumPrefixes: cleanAlbumPrefixes,
             contentHashOverride: singleHash,
-            isSharedFolder: false,
+            isSharedFolder: hasCueSibling,
             discoveredBookIds: discoveredBookIds,
             onProgress: onProgress,
           );
@@ -356,34 +502,38 @@ class LibraryScanner {
         for (final file in remainingAudio) {
           final ext = p.extension(file.path).toLowerCase();
           final singleBookId = _stableId('${root.id}|file|${file.path}');
-          final singleHash = await _computeContentHash(
-            [file, ...imageFiles],
-            cleanAlbumPrefixes: cleanAlbumPrefixes,
-          );
-          if (ext == '.m4b' &&
-              await _canSkipBook(singleBookId, singleHash, existingIndex)) {
-            sawStandalone = true;
-            discoveredBookIds.add(singleBookId);
-            onProgress?.call(
-              ScanProgress(
-                booksFound: discoveredBookIds.length,
-                currentPath: p.basenameWithoutExtension(file.path),
-              ),
+          String? singleHash;
+          if (ext == '.m4b') {
+            singleHash = await _computeContentHash(
+              [file, ...imageFiles],
+              cleanAlbumPrefixes: cleanAlbumPrefixes,
             );
-            continue;
+            if (await _canSkipBook(singleBookId, singleHash, existingIndex)) {
+              sawStandalone = true;
+              _recordDiscoveredBook(
+                discoveredBookIds,
+                singleBookId,
+                p.basenameWithoutExtension(file.path),
+                onProgress,
+              );
+              continue;
+            }
           }
 
           final meta = await AudioMetadataParser.parseFile(file.path);
           final track = _ScannedTrack(file: file, meta: meta);
           if (track.meta.chapters.isNotEmpty || ext == '.m4b') {
             sawStandalone = true;
+            singleHash ??= await _computeContentHash(
+              [file, ...imageFiles],
+              cleanAlbumPrefixes: cleanAlbumPrefixes,
+            );
             if (await _canSkipBook(singleBookId, singleHash, existingIndex)) {
-              discoveredBookIds.add(singleBookId);
-              onProgress?.call(
-                ScanProgress(
-                  booksFound: discoveredBookIds.length,
-                  currentPath: p.basenameWithoutExtension(file.path),
-                ),
+              _recordDiscoveredBook(
+                discoveredBookIds,
+                singleBookId,
+                p.basenameWithoutExtension(file.path),
+                onProgress,
               );
             } else {
               await _saveSingleFileBook(
@@ -421,12 +571,15 @@ class LibraryScanner {
               imageFiles: imageFiles,
               cleanAlbumPrefixes: cleanAlbumPrefixes,
               contentHashOverride: wholeFolderHash,
-              isSharedFolder: false,
+              isSharedFolder: hasCueSibling,
               discoveredBookIds: discoveredBookIds,
               onProgress: onProgress,
             );
           } else {
             for (final entry in byAlbum.entries) {
+              final albumSuffix = entry.key;
+              final albumBookId =
+                  _stableId('${root.id}|dir|${dir.path}|$albumSuffix');
               final albumHash = await _computeContentHash(
                 [
                   for (final t in entry.value) t.file,
@@ -434,16 +587,24 @@ class LibraryScanner {
                 ],
                 cleanAlbumPrefixes: cleanAlbumPrefixes,
               );
+              if (await _canSkipBook(albumBookId, albumHash, existingIndex)) {
+                _recordDiscoveredBook(
+                  discoveredBookIds,
+                  albumBookId,
+                  entry.key,
+                  onProgress,
+                );
+                continue;
+              }
               await _saveMultiFileBook(
                 root: root,
                 bookDir: dir,
                 tracks: entry.value,
                 imageFiles: imageFiles,
-                albumKeySuffix:
-                    (byAlbum.length == 1 && !sawStandalone) ? null : entry.key,
+                albumKeySuffix: albumSuffix,
                 cleanAlbumPrefixes: cleanAlbumPrefixes,
                 contentHashOverride: albumHash,
-                isSharedFolder: byAlbum.length > 1 || sawStandalone,
+                isSharedFolder: byAlbum.length > 1 || sawStandalone || hasCueSibling,
                 discoveredBookIds: discoveredBookIds,
                 onProgress: onProgress,
               );
@@ -451,6 +612,11 @@ class LibraryScanner {
           }
         }
       }
+      if (discDirs.isNotEmpty) {
+        regularSubDirs.addAll(discDirs);
+      }
+    } else if (discDirs.isNotEmpty) {
+      regularSubDirs.addAll(discDirs);
     }
 
     // 3. Recurse into non-disc subdirectories
@@ -464,6 +630,101 @@ class LibraryScanner {
         onProgress: onProgress,
       );
     }
+    return true;
+  }
+
+  Future<void> _saveCueBook({
+    required String rootId,
+    required Directory dir,
+    required File cueFile,
+    required CueSheetData initialCue,
+    required File pairedAudio,
+    required String cueBookId,
+    required String cueContentHash,
+    required List<File> imageFiles,
+    required bool cleanAlbumPrefixes,
+    required bool isSharedFolder,
+    Set<String>? discoveredBookIds,
+    void Function(ScanProgress)? onProgress,
+    ExtractedAudioMetadata? parsedMeta,
+  }) async {
+    final meta =
+        parsedMeta ?? await AudioMetadataParser.parseFile(pairedAudio.path);
+    final cueChapters = meta.durationMs > 0
+        ? finalizeChapterDurations(
+            [
+              for (final ch in initialCue.chapters)
+                (ch.startOffsetMs, ch.title),
+            ],
+            meta.durationMs,
+          )
+        : initialCue.chapters;
+    if (cueChapters.isEmpty) return;
+
+    final rawAlbum = initialCue.albumTitle ??
+        meta.album ??
+        p.basenameWithoutExtension(pairedAudio.path);
+    final parsed = parseBookTitle(rawAlbum, cleanPrefixes: cleanAlbumPrefixes);
+    final coverPath = await _resolveCover(
+      bookId: cueBookId,
+      rawAlbum: rawAlbum,
+      displayTitle: parsed.displayTitle,
+      folderName: p.basename(dir.path),
+      audioStem: p.basenameWithoutExtension(pairedAudio.path),
+      imageFiles: imageFiles,
+      embeddedBytes: meta.coverBytes,
+      embeddedExt: meta.coverExtension,
+      isSharedFolder: isSharedFolder,
+    );
+
+    final totalMs = meta.durationMs > 0
+        ? meta.durationMs
+        : cueChapters.fold<int>(0, (s, c) => s + c.durationMs);
+    final chapters = [
+      for (var i = 0; i < cueChapters.length; i++)
+        Chapter(
+          id: _stableId('$cueBookId|ch|$i'),
+          bookId: cueBookId,
+          indexNum: i,
+          title: cueChapters[i].title,
+          filePath: pairedAudio.path,
+          startOffsetMs: cueChapters[i].startOffsetMs,
+          durationMs: cueChapters[i].durationMs,
+          trackNum: i + 1,
+        ),
+    ];
+
+    final credits = _resolveCredits(
+      albumArtist: meta.albumArtist,
+      artist: meta.artist,
+      composer: meta.composer,
+      explicitNarrator: meta.narrator,
+      cuePerformer: initialCue.performer,
+    );
+
+    final book = Book(
+      id: cueBookId,
+      rootId: rootId,
+      rawAlbum: rawAlbum,
+      displayTitle: parsed.displayTitle,
+      author: credits.author,
+      narrator: credits.narrator,
+      seriesName: _firstNonEmpty([meta.seriesName]) ?? parsed.seriesName,
+      seriesIndex: _firstNonEmpty([meta.seriesIndex]) ?? parsed.seriesIndex,
+      folderPath: dir.path,
+      coverPath: coverPath,
+      totalDurationMs: totalMs,
+      formatKind: AudiobookFormat.cueSheet,
+      contentHash: cueContentHash,
+      addedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.upsertScannedBook(book, chapters);
+    _recordDiscoveredBook(
+      discoveredBookIds,
+      cueBookId,
+      book.displayTitle,
+      onProgress,
+    );
   }
 
   Future<void> _saveSingleFileBook({
@@ -472,9 +733,10 @@ class LibraryScanner {
     required _ScannedTrack track,
     required List<File> imageFiles,
     required bool cleanAlbumPrefixes,
+    String? bookIdOverride,
     String? contentHashOverride,
     required bool isSharedFolder,
-    required Set<String> discoveredBookIds,
+    Set<String>? discoveredBookIds,
     void Function(ScanProgress)? onProgress,
   }) async {
     final meta = track.meta;
@@ -486,7 +748,7 @@ class LibraryScanner {
             ? meta.title!.trim()
             : fallbackTitle);
     final parsed = parseBookTitle(rawAlbum, cleanPrefixes: cleanAlbumPrefixes);
-    final bookId = _stableId('${root.id}|file|${track.file.path}');
+    final bookId = bookIdOverride ?? _stableId('${root.id}|file|${track.file.path}');
 
     final coverPath = await _resolveCover(
       bookId: bookId,
@@ -555,6 +817,13 @@ class LibraryScanner {
           cleanAlbumPrefixes: cleanAlbumPrefixes,
         );
 
+    final resolvedSeriesName = (meta.seriesName?.trim().isNotEmpty == true)
+        ? meta.seriesName!.trim()
+        : parsed.seriesName;
+    final resolvedSeriesIndex = (meta.seriesIndex?.trim().isNotEmpty == true)
+        ? meta.seriesIndex!.trim()
+        : parsed.seriesIndex;
+
     final book = Book(
       id: bookId,
       rootId: root.id,
@@ -562,8 +831,8 @@ class LibraryScanner {
       displayTitle: parsed.displayTitle,
       author: credits.author,
       narrator: credits.narrator,
-      seriesName: parsed.seriesName,
-      seriesIndex: parsed.seriesIndex,
+      seriesName: resolvedSeriesName,
+      seriesIndex: resolvedSeriesIndex,
       folderPath: bookDir.path,
       coverPath: coverPath,
       totalDurationMs: totalMs,
@@ -573,12 +842,11 @@ class LibraryScanner {
     );
 
     await db.upsertScannedBook(book, chapters);
-    discoveredBookIds.add(bookId);
-    onProgress?.call(
-      ScanProgress(
-        booksFound: discoveredBookIds.length,
-        currentPath: book.displayTitle,
-      ),
+    _recordDiscoveredBook(
+      discoveredBookIds,
+      bookId,
+      book.displayTitle,
+      onProgress,
     );
   }
 
@@ -588,10 +856,11 @@ class LibraryScanner {
     required List<_ScannedTrack> tracks,
     required List<File> imageFiles,
     String? albumKeySuffix,
+    String? bookIdOverride,
     required bool cleanAlbumPrefixes,
     String? contentHashOverride,
     required bool isSharedFolder,
-    required Set<String> discoveredBookIds,
+    Set<String>? discoveredBookIds,
     void Function(ScanProgress)? onProgress,
   }) async {
     tracks.sort((a, b) {
@@ -601,8 +870,10 @@ class LibraryScanner {
 
       final trkA = a.meta.trackNumber;
       final trkB = b.meta.trackNumber;
-      if (trkA != null && trkB != null && trkA != trkB) {
-        return trkA.compareTo(trkB);
+      if (trkA != null && trkB != null) {
+        if (trkA != trkB) return trkA.compareTo(trkB);
+      } else if (trkA != null || trkB != null) {
+        return trkA != null ? -1 : 1;
       }
       return naturalCompare(
         p.basename(a.file.path),
@@ -625,7 +896,7 @@ class LibraryScanner {
     final idSource = albumKeySuffix == null
         ? '${root.id}|dir|${bookDir.path}'
         : '${root.id}|dir|${bookDir.path}|$albumKeySuffix';
-    final bookId = _stableId(idSource);
+    final bookId = bookIdOverride ?? _stableId(idSource);
 
     final coverTrack = tracks.firstWhere(
       (t) => t.meta.coverBytes != null,
@@ -653,7 +924,7 @@ class LibraryScanner {
           : p.basenameWithoutExtension(t.file.path);
       chapters.add(
         Chapter(
-          id: _stableId('$bookId|ch|$i|${t.file.path}'),
+          id: _stableId('$bookId|ch|${t.file.path}'),
           bookId: bookId,
           indexNum: i,
           title: chapterTitle,
@@ -667,18 +938,15 @@ class LibraryScanner {
     }
 
     final totalMs = chapters.fold<int>(0, (s, c) => s + c.durationMs);
-    String? author;
-    String? narrator;
-    for (final t in tracks) {
-      final credits = _resolveCredits(
-        albumArtist: t.meta.albumArtist,
-        artist: t.meta.artist,
-        composer: t.meta.composer,
-        explicitNarrator: t.meta.narrator,
-      );
-      author ??= credits.author;
-      narrator ??= credits.narrator;
-    }
+    final credits = _resolveCredits(
+      albumArtist: _firstNonEmpty(tracks.map((t) => t.meta.albumArtist)),
+      artist: _firstNonEmpty(tracks.map((t) => t.meta.artist)),
+      composer: _firstNonEmpty(tracks.map((t) => t.meta.composer)),
+      explicitNarrator: _firstNonEmpty(tracks.map((t) => t.meta.narrator)),
+    );
+    final metaSeriesName = _firstNonEmpty(tracks.map((t) => t.meta.seriesName));
+    final metaSeriesIndex =
+        _firstNonEmpty(tracks.map((t) => t.meta.seriesIndex));
     final contentHash = contentHashOverride ??
         await _computeContentHash(
           [
@@ -693,10 +961,10 @@ class LibraryScanner {
       rootId: root.id,
       rawAlbum: rawAlbum,
       displayTitle: parsed.displayTitle,
-      author: author,
-      narrator: narrator,
-      seriesName: parsed.seriesName,
-      seriesIndex: parsed.seriesIndex,
+      author: credits.author,
+      narrator: credits.narrator,
+      seriesName: metaSeriesName ?? parsed.seriesName,
+      seriesIndex: metaSeriesIndex ?? parsed.seriesIndex,
       folderPath: bookDir.path,
       coverPath: coverPath,
       totalDurationMs: totalMs,
@@ -706,12 +974,11 @@ class LibraryScanner {
     );
 
     await db.upsertScannedBook(book, chapters);
-    discoveredBookIds.add(bookId);
-    onProgress?.call(
-      ScanProgress(
-        booksFound: discoveredBookIds.length,
-        currentPath: book.displayTitle,
-      ),
+    _recordDiscoveredBook(
+      discoveredBookIds,
+      bookId,
+      book.displayTitle,
+      onProgress,
     );
   }
 
@@ -731,8 +998,7 @@ class LibraryScanner {
     required String? embeddedExt,
     required bool isSharedFolder,
   }) async {
-    String norm(String s) =>
-        s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    String norm(String s) => s.toLowerCase().replaceAll(_nonAlphaNumRe, '');
 
     final titleKeys = <String>{
       norm(rawAlbum),
@@ -762,14 +1028,12 @@ class LibraryScanner {
 
     // 3. Embedded artwork cached in app support dir
     if (embeddedBytes != null && embeddedBytes.isNotEmpty) {
-      final cacheDir = Directory(coverCacheDirPath);
-      if (!await cacheDir.exists()) {
-        await cacheDir.create(recursive: true);
-      }
-      final ext = embeddedExt ?? 'jpg';
-      final target = File(p.join(cacheDir.path, '$bookId.$ext'));
-      await target.writeAsBytes(embeddedBytes, flush: true);
-      return target.path;
+      return writeCachedCoverBytes(
+        coverCacheDirPath,
+        bookId,
+        embeddedBytes,
+        embeddedExt ?? 'jpg',
+      );
     }
 
     // 4. First available image in a dedicated book folder
@@ -806,10 +1070,7 @@ class LibraryScanner {
       author = art;
     }
 
-    String? narrator = explNar ?? art ?? comp;
-    if (narrator == null && aArt != null) {
-      narrator = aArt;
-    }
+    final String? narrator = explNar ?? art ?? comp;
 
     return (author: author, narrator: narrator);
   }

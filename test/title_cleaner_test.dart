@@ -150,6 +150,26 @@ void main() {
         ),
         'Ch 24',
       );
+      expect(
+        formatChapterBadgeTitle(
+          chapterIndex: 23,
+          rawTitle: 'Chapter 24 of 38',
+          totalChapters: 38,
+        ),
+        'Ch 24/38',
+      );
+    });
+  });
+
+  group('title_cleaner safety regressions', () {
+    test('preserves Apollo 13, 3.14, and mismatched bracket prefixes', () {
+      final apollo = parseBookTitle('Apollo 13: The Lost Moon');
+      expect(apollo.displayTitle, 'Apollo 13: The Lost Moon');
+      expect(apollo.seriesName, isNull);
+      expect(apollo.seriesIndex, isNull);
+
+      expect(cleanChapterTitle('3.14 - Pi'), '3.14 - Pi');
+      expect(cleanChapterTitle('[01) Chapter Name'), '[01) Chapter Name');
     });
   });
 }

@@ -12,6 +12,27 @@ class ParsedBookTitle {
   final String? seriesIndex;
 }
 
+final RegExp _bookCodePrefixRe = RegExp(
+  r'^([A-Za-z]{1,6})(\s*)0*(\d{1,3})\s*(?::\s*|[\-–—|]\s+)(.+)$',
+);
+
+final RegExp _bookBracketPrefixRe = RegExp(
+  r'^(?:\[\s*0*(\d{1,3})\s*\]|\(\s*0*(\d{1,3})\s*\))\s*[:\-–—]?\s*(.+)$',
+);
+
+final RegExp _bookNumericDashPrefixRe = RegExp(
+  r'^#?0*(\d{1,2})\s*[-–—|]\s+(.+)$',
+);
+
+const Set<String> _bookSeriesKeywords = {
+  'book',
+  'bk',
+  'vol',
+  'volume',
+  'part',
+  'pt',
+};
+
 /// Non-destructively extracts optional series prefixes while preserving [rawAlbum].
 ///
 /// Examples:
@@ -28,31 +49,33 @@ ParsedBookTitle parseBookTitle(String rawAlbum, {bool cleanPrefixes = true}) {
     return ParsedBookTitle(rawAlbum: trimmed, displayTitle: trimmed);
   }
 
-  // Pattern 1: Alphanumeric series code like "HP01: Title" or "HP01 - Title"
-  final codePrefix = RegExp(
-    r'^([A-Za-z]{1,6})\s*0*(\d{1,3})\s*[:\-–|]\s+(.+)$',
-  ).firstMatch(trimmed);
+  // Pattern 1: Alphanumeric series code like "HP01: Title" or "Book 02 - Title"
+  final codePrefix = _bookCodePrefixRe.firstMatch(trimmed);
   if (codePrefix != null) {
     final code = codePrefix.group(1)!;
-    final index = codePrefix.group(2)!;
-    final title = codePrefix.group(3)!.trim();
-    if (title.isNotEmpty) {
+    final space = codePrefix.group(2)!;
+    final index = codePrefix.group(3)!;
+    final title = codePrefix.group(4)!.trim();
+    final lowerCode = code.toLowerCase();
+    final isShortCaps = code.length <= 4 && code == code.toUpperCase();
+    // Avoid stripping real title phrases like "Apollo 13: The Lost Moon".
+    final allowPrefix =
+        space.isEmpty || isShortCaps || _bookSeriesKeywords.contains(lowerCode);
+    if (allowPrefix && title.isNotEmpty) {
       return ParsedBookTitle(
         rawAlbum: trimmed,
         displayTitle: title,
-        seriesName: code.toLowerCase() == 'book' ? null : code,
+        seriesName: _bookSeriesKeywords.contains(lowerCode) ? null : code,
         seriesIndex: index,
       );
     }
   }
 
   // Pattern 2: Bracketed number like "[01] Title" or "(01) Title"
-  final bracketPrefix = RegExp(
-    r'^[\[\(]\s*0*(\d{1,3})\s*[\]\)]\s*[-–:]?\s*(.+)$',
-  ).firstMatch(trimmed);
+  final bracketPrefix = _bookBracketPrefixRe.firstMatch(trimmed);
   if (bracketPrefix != null) {
-    final index = bracketPrefix.group(1)!;
-    final title = bracketPrefix.group(2)!.trim();
+    final index = bracketPrefix.group(1) ?? bracketPrefix.group(2)!;
+    final title = bracketPrefix.group(3)!.trim();
     if (title.isNotEmpty) {
       return ParsedBookTitle(
         rawAlbum: trimmed,
@@ -63,9 +86,7 @@ ParsedBookTitle parseBookTitle(String rawAlbum, {bool cleanPrefixes = true}) {
   }
 
   // Pattern 3: "#01 - Title" or "01 - Title" (explicit dash/pipe, never "2001: ...")
-  final numericDashPrefix = RegExp(
-    r'^#?0*(\d{1,2})\s*[-–|]\s+(.+)$',
-  ).firstMatch(trimmed);
+  final numericDashPrefix = _bookNumericDashPrefixRe.firstMatch(trimmed);
   if (numericDashPrefix != null) {
     final index = numericDashPrefix.group(1)!;
     final title = numericDashPrefix.group(2)!.trim();
@@ -116,21 +137,21 @@ final RegExp _labeledWordChapterRe = RegExp(
 );
 
 final RegExp _compactDiscTrackRe = RegExp(
-  r'^(?:D\d{1,2}T\d{1,3}|\d{1,2}[-.]\d{1,3})\s*[:\-–—.|]\s*(.+)$',
+  r'^(?:D\d{1,2}T\d{1,3}|\d{1,2}-\d{1,3}|\d{1,2}\.0\d{1,2})\s*[:\-–—.|]\s*(.+)$',
   caseSensitive: false,
 );
 
 final RegExp _bracketNumberPrefixRe = RegExp(
-  r'^[\[\(]\s*0*\d{1,3}\s*[\]\)]\s*[:\-–—.|]?\s*(.+)$',
+  r'^(?:\[\s*0*\d{1,3}\s*\]|\(\s*0*\d{1,3}\s*\))(?:\s*[:\-–—.|]\s*|\s+)(.+)$',
 );
 
 final RegExp _bareNumberPrefixRe = RegExp(
-  r'^#?0*\d{1,3}(?:\s*(?:of|/)\s*\d{1,3})?\s*[:\-–—.|]\s*(.+)$',
+  r'^#?0*\d{1,3}(?:\s*(?:of|/)\s*\d{1,3})?\s*(?:[:\-–—|]|\.(?=\s))\s*(.+)$',
   caseSensitive: false,
 );
 
 final RegExp _bareChapterOnlyRe = RegExp(
-  r'^(?:chapter|chap\.?|ch\.?|track|trk\.?)?\s*0*(\d{1,3})$',
+  r'^(?:chapter|chap\.?|ch\.?|track|trk\.?)?\s*0*(\d{1,3})(?:\s*(?:of|/)\s*\d{1,3})?$',
   caseSensitive: false,
 );
 
@@ -145,16 +166,22 @@ String cleanChapterTitle(
   if (current.isEmpty) return '';
 
   // Strip a leading book or album name when followed by an explicit separator.
+  final seenPrefixes = <String>{};
   for (final candidate in [rawAlbum, bookTitle]) {
     final prefix = candidate?.trim();
-    if (prefix == null || prefix.isEmpty) continue;
-    final bookPrefixRe = RegExp(
-      '^${RegExp.escape(prefix)}\\s*[:\\-–—.|/]\\s*(.+)\$',
-      caseSensitive: false,
-    );
-    final match = bookPrefixRe.firstMatch(current);
-    if (match != null) {
-      final rest = match.group(1)!.trim();
+    if (prefix == null || prefix.length < 2) continue;
+    final lowerPrefix = prefix.toLowerCase();
+    if (!seenPrefixes.add(lowerPrefix)) continue;
+    if (current.length <= prefix.length ||
+        !current.toLowerCase().startsWith(lowerPrefix)) {
+      continue;
+    }
+    var pos = prefix.length;
+    while (pos < current.length && current[pos] == ' ') {
+      pos++;
+    }
+    if (pos < current.length && ':-–—.|/'.contains(current[pos])) {
+      final rest = current.substring(pos + 1).trim();
       if (rest.isNotEmpty) {
         current = rest;
       }

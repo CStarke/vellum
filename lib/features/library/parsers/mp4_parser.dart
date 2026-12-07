@@ -1,25 +1,33 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'parser_utils.dart';
 
 class Mp4Parser {
+  static _Mp4Box? _findBox(List<_Mp4Box> boxes, String type) {
+    for (final box in boxes) {
+      if (box.type == type) return box;
+    }
+    return null;
+  }
   static Future<ExtractedAudioMetadata> parseFile(String filePath) async {
     final raf = await File(filePath).open();
     try {
       final fileLen = await raf.length();
-      final topBoxes = await _readBoxes(raf, 0, fileLen);
-      final moov = topBoxes.where((b) => b.type == 'moov').firstOrNull;
+      final topBoxes = await _readBoxes(raf, 0, fileLen, fileLength: fileLen);
+      final moov = _findBox(topBoxes, 'moov');
       if (moov == null) return const ExtractedAudioMetadata();
 
-      final moovChildren = await _readBoxes(raf, moov.dataStart, moov.end);
+      final moovChildren =
+          await _readBoxes(raf, moov.dataStart, moov.end, fileLength: fileLen);
       var durationMs = 0;
 
       // 1. Duration from mvhd
-      final mvhd = moovChildren.where((b) => b.type == 'mvhd').firstOrNull;
+      final mvhd = _findBox(moovChildren, 'mvhd');
       if (mvhd != null) {
-        durationMs = await _parseMvhdDurationMs(raf, mvhd);
+        durationMs = await _parseMvhdDurationMs(raf, mvhd, fileLen);
       }
 
       // 2. Metadata & Nero chpl from udta
@@ -29,29 +37,57 @@ class Mp4Parser {
       String? albumArtist;
       String? composer;
       String? narrator;
+      String? seriesName;
+      String? seriesIndex;
       int? trackNumber;
       int? discNumber;
       Uint8List? coverBytes;
       String? coverExt;
       var chapters = <ExtractedChapter>[];
 
-      final udta = moovChildren.where((b) => b.type == 'udta').firstOrNull;
+      final udta = _findBox(moovChildren, 'udta');
       if (udta != null) {
-        final udtaChildren = await _readBoxes(raf, udta.dataStart, udta.end);
-        final meta = udtaChildren.where((b) => b.type == 'meta').firstOrNull;
+        final udtaChildren = await _readBoxes(
+          raf,
+          udta.dataStart,
+          udta.end,
+          fileLength: fileLen,
+        );
+        final meta = _findBox(udtaChildren, 'meta');
         if (meta != null && meta.dataSize > 4) {
-          // 'meta' is a FullBox (4 bytes version+flags before children).
-          final metaChildren =
-              await _readBoxes(raf, meta.dataStart + 4, meta.end);
-          final ilst =
-              metaChildren.where((b) => b.type == 'ilst').firstOrNull;
+          // 'meta' is normally a FullBox (+4 bytes), though some muxers omit version+flags.
+          var metaChildren = await _readBoxes(
+            raf,
+            meta.dataStart + 4,
+            meta.end,
+            fileLength: fileLen,
+          );
+          if (_findBox(metaChildren, 'ilst') == null) {
+            metaChildren = await _readBoxes(
+              raf,
+              meta.dataStart,
+              meta.end,
+              fileLength: fileLen,
+            );
+          }
+          final ilst = _findBox(metaChildren, 'ilst');
           if (ilst != null) {
-            final items = await _readBoxes(raf, ilst.dataStart, ilst.end);
+            final items = await _readBoxes(
+              raf,
+              ilst.dataStart,
+              ilst.end,
+              fileLength: fileLen,
+            );
             for (final item in items) {
               if (item.type == '----') {
-                final children = await _readBoxes(raf, item.dataStart, item.end);
-                final nameAtom = children.where((b) => b.type == 'name').firstOrNull;
-                final dataAtom = children.where((b) => b.type == 'data').firstOrNull;
+                final children = await _readBoxes(
+                  raf,
+                  item.dataStart,
+                  item.end,
+                  fileLength: fileLen,
+                );
+                final nameAtom = _findBox(children, 'name');
+                final dataAtom = _findBox(children, 'data');
                 if (nameAtom != null &&
                     nameAtom.dataSize > 4 &&
                     dataAtom != null &&
@@ -60,15 +96,16 @@ class Mp4Parser {
                     raf,
                     nameAtom.dataStart + 4,
                     (nameAtom.dataSize - 4).clamp(0, 1024),
+                    fileLength: fileLen,
                   );
                   final freeformName = utf8
                       .decode(nameBytes, allowMalformed: true)
-                      .trim()
-                      .toLowerCase();
+                      .trim();
                   final raw = await readFileSlice(
                     raf,
                     dataAtom.dataStart,
                     dataAtom.dataSize.clamp(0, 1024 * 1024),
+                    fileLength: fileLen,
                   );
                   if (raw.length > 8) {
                     final typeIndicator = readUint32BEAt(raw, 0) & 0x00FFFFFF;
@@ -77,26 +114,34 @@ class Mp4Parser {
                       Uint8List.sublistView(raw, 8),
                     );
                     if (val != null) {
-                      if (freeformName == 'narrator' ||
-                          freeformName == 'reader' ||
-                          freeformName == 'read by') {
-                        narrator ??= val;
-                      } else if (freeformName == 'author') {
-                        albumArtist ??= val;
-                      }
+                      applyCustomTag(
+                        freeformName,
+                        val,
+                        onNarrator: (v) => narrator ??= v,
+                        onAuthor: (v) => albumArtist ??= v,
+                        onSeriesName: (v) => seriesName ??= v,
+                        onSeriesIndex: (v) => seriesIndex ??= v,
+                      );
                     }
                   }
                 }
                 continue;
               }
-              final dataAtom = (await _readBoxes(raf, item.dataStart, item.end))
-                  .where((b) => b.type == 'data')
-                  .firstOrNull;
+              final dataAtom = _findBox(
+                await _readBoxes(
+                  raf,
+                  item.dataStart,
+                  item.end,
+                  fileLength: fileLen,
+                ),
+                'data',
+              );
               if (dataAtom == null || dataAtom.dataSize <= 8) continue;
               final raw = await readFileSlice(
                 raf,
                 dataAtom.dataStart,
                 dataAtom.dataSize.clamp(0, 16 * 1024 * 1024),
+                fileLength: fileLen,
               );
               if (raw.length <= 8) continue;
               final typeIndicator = readUint32BEAt(raw, 0) & 0x00FFFFFF;
@@ -138,8 +183,7 @@ class Mp4Parser {
                     coverBytes = Uint8List.fromList(payload);
                     coverExt = typeIndicator == 14
                         ? 'png'
-                        : (imageExtensionFromMimeOrBytes(null, coverBytes) ??
-                            'jpg');
+                        : imageExtensionFromMimeOrBytes(null, coverBytes);
                   }
                   break;
               }
@@ -147,16 +191,21 @@ class Mp4Parser {
           }
         }
 
-        final chpl = udtaChildren.where((b) => b.type == 'chpl').firstOrNull;
+        final chpl = _findBox(udtaChildren, 'chpl');
         if (chpl != null) {
-          chapters = await _parseChpl(raf, chpl, durationMs);
+          chapters = await _parseChpl(raf, chpl, durationMs, fileLen);
         }
       }
 
       // 3. Fallback to QuickTime chapter track (tref -> chap) if chpl is empty
       if (chapters.isEmpty) {
         final traks = moovChildren.where((b) => b.type == 'trak').toList();
-        chapters = await _parseQuickTimeChapterTrack(raf, traks, durationMs);
+        chapters = await _parseQuickTimeChapterTrack(
+          raf,
+          traks,
+          durationMs,
+          fileLen,
+        );
       }
 
       return ExtractedAudioMetadata(
@@ -166,6 +215,8 @@ class Mp4Parser {
         albumArtist: albumArtist,
         composer: composer,
         narrator: narrator,
+        seriesName: seriesName,
+        seriesIndex: seriesIndex,
         trackNumber: trackNumber,
         discNumber: discNumber,
         durationMs: durationMs,
@@ -188,19 +239,25 @@ class Mp4Parser {
   static Future<int> _parseMvhdDurationMs(
     RandomAccessFile raf,
     _Mp4Box mvhd,
+    int fileLen,
   ) async {
-    final bytes = await readFileSlice(raf, mvhd.dataStart, mvhd.dataSize);
+    final bytes = await readFileSlice(
+      raf,
+      mvhd.dataStart,
+      mvhd.dataSize,
+      fileLength: fileLen,
+    );
     if (bytes.length < 20) return 0;
     final version = bytes[0];
     if (version == 1 && bytes.length >= 32) {
       final timescale = readUint32BEAt(bytes, 20);
       final duration = readUint64BEAt(bytes, 24);
-      if (timescale <= 0) return 0;
+      if (timescale <= 0 || duration >= 0x7FFFFFFFFFFFFFFF) return 0;
       return ((duration * 1000) / timescale).round();
     } else {
       final timescale = readUint32BEAt(bytes, 12);
       final duration = readUint32BEAt(bytes, 16);
-      if (timescale <= 0) return 0;
+      if (timescale <= 0 || duration == 0xFFFFFFFF) return 0;
       return ((duration * 1000) / timescale).round();
     }
   }
@@ -209,11 +266,13 @@ class Mp4Parser {
     RandomAccessFile raf,
     _Mp4Box chpl,
     int totalDurationMs,
+    int fileLen,
   ) async {
     final bytes = await readFileSlice(
       raf,
       chpl.dataStart,
       chpl.dataSize.clamp(0, 4 * 1024 * 1024),
+      fileLength: fileLen,
     );
     if (bytes.length < 9) return [];
 
@@ -221,9 +280,8 @@ class Mp4Parser {
     final version = bytes[0];
     var pos = version == 1 ? 8 : 4;
     if (pos >= bytes.length) return [];
-    final count = version == 1
-        ? readUint32BEAt(bytes, 5)
-        : bytes[4];
+    final rawCount = version == 1 ? readUint32BEAt(bytes, 5) : bytes[4];
+    final count = rawCount.clamp(0, 20000);
     pos = version == 1 ? 9 : 5;
 
     final rawChapters = <(int startMs, String title)>[];
@@ -233,28 +291,44 @@ class Mp4Parser {
       final nameLen = bytes[pos++];
       if (pos + nameLen > bytes.length) break;
       final title = utf8
-          .decode(bytes.sublist(pos, pos + nameLen), allowMalformed: true)
+          .decode(Uint8List.sublistView(bytes, pos, pos + nameLen),
+              allowMalformed: true)
+          .replaceAll('\u0000', '')
           .trim();
       pos += nameLen;
-      rawChapters.add((start100ns ~/ 10000, title));
+      rawChapters.add((
+        start100ns ~/ 10000,
+        title.isEmpty ? 'Chapter ${i + 1}' : title,
+      ));
     }
 
-    return _finalizeChapterDurations(rawChapters, totalDurationMs);
+    return finalizeChapterDurations(rawChapters, totalDurationMs);
   }
 
   static Future<List<ExtractedChapter>> _parseQuickTimeChapterTrack(
     RandomAccessFile raf,
     List<_Mp4Box> traks,
     int totalDurationMs,
+    int fileLen,
   ) async {
     final trackById = <int, _Mp4Box>{};
     int? chapterTrackId;
 
     for (final trak in traks) {
-      final children = await _readBoxes(raf, trak.dataStart, trak.end);
-      final tkhd = children.where((b) => b.type == 'tkhd').firstOrNull;
+      final children = await _readBoxes(
+        raf,
+        trak.dataStart,
+        trak.end,
+        fileLength: fileLen,
+      );
+      final tkhd = _findBox(children, 'tkhd');
       if (tkhd != null) {
-        final tkhdBytes = await readFileSlice(raf, tkhd.dataStart, 24);
+        final tkhdBytes = await readFileSlice(
+          raf,
+          tkhd.dataStart,
+          24,
+          fileLength: fileLen,
+        );
         if (tkhdBytes.length >= 16) {
           final version = tkhdBytes[0];
           final id = version == 1
@@ -264,12 +338,22 @@ class Mp4Parser {
         }
       }
 
-      final tref = children.where((b) => b.type == 'tref').firstOrNull;
+      final tref = _findBox(children, 'tref');
       if (tref != null && chapterTrackId == null) {
-        final trefChildren = await _readBoxes(raf, tref.dataStart, tref.end);
-        final chap = trefChildren.where((b) => b.type == 'chap').firstOrNull;
+        final trefChildren = await _readBoxes(
+          raf,
+          tref.dataStart,
+          tref.end,
+          fileLength: fileLen,
+        );
+        final chap = _findBox(trefChildren, 'chap');
         if (chap != null && chap.dataSize >= 4) {
-          final chapBytes = await readFileSlice(raf, chap.dataStart, 4);
+          final chapBytes = await readFileSlice(
+            raf,
+            chap.dataStart,
+            4,
+            fileLength: fileLen,
+          );
           if (chapBytes.length == 4) {
             chapterTrackId = readUint32BEAt(chapBytes, 0);
           }
@@ -281,15 +365,30 @@ class Mp4Parser {
     final chapTrak = trackById[chapterTrackId];
     if (chapTrak == null) return [];
 
-    final trakChildren = await _readBoxes(raf, chapTrak.dataStart, chapTrak.end);
-    final mdia = trakChildren.where((b) => b.type == 'mdia').firstOrNull;
+    final trakChildren = await _readBoxes(
+      raf,
+      chapTrak.dataStart,
+      chapTrak.end,
+      fileLength: fileLen,
+    );
+    final mdia = _findBox(trakChildren, 'mdia');
     if (mdia == null) return [];
-    final mdiaChildren = await _readBoxes(raf, mdia.dataStart, mdia.end);
+    final mdiaChildren = await _readBoxes(
+      raf,
+      mdia.dataStart,
+      mdia.end,
+      fileLength: fileLen,
+    );
 
     var timescale = 1000;
-    final mdhd = mdiaChildren.where((b) => b.type == 'mdhd').firstOrNull;
+    final mdhd = _findBox(mdiaChildren, 'mdhd');
     if (mdhd != null) {
-      final b = await readFileSlice(raf, mdhd.dataStart, 24);
+      final b = await readFileSlice(
+        raf,
+        mdhd.dataStart,
+        24,
+        fileLength: fileLen,
+      );
       if (b.length >= 16) {
         final version = b[0];
         final ts = version == 1 && b.length >= 24
@@ -299,42 +398,71 @@ class Mp4Parser {
       }
     }
 
-    final minf = mdiaChildren.where((b) => b.type == 'minf').firstOrNull;
+    final minf = _findBox(mdiaChildren, 'minf');
     if (minf == null) return [];
-    final minfChildren = await _readBoxes(raf, minf.dataStart, minf.end);
-    final stbl = minfChildren.where((b) => b.type == 'stbl').firstOrNull;
+    final minfChildren = await _readBoxes(
+      raf,
+      minf.dataStart,
+      minf.end,
+      fileLength: fileLen,
+    );
+    final stbl = _findBox(minfChildren, 'stbl');
     if (stbl == null) return [];
-    final stblChildren = await _readBoxes(raf, stbl.dataStart, stbl.end);
+    final stblChildren = await _readBoxes(
+      raf,
+      stbl.dataStart,
+      stbl.end,
+      fileLength: fileLen,
+    );
 
-    final sttsBox = stblChildren.where((b) => b.type == 'stts').firstOrNull;
-    final stszBox = stblChildren.where((b) => b.type == 'stsz').firstOrNull;
-    final stscBox = stblChildren.where((b) => b.type == 'stsc').firstOrNull;
-    final stcoBox = stblChildren.where((b) => b.type == 'stco').firstOrNull;
-    final co64Box = stblChildren.where((b) => b.type == 'co64').firstOrNull;
+    final sttsBox = _findBox(stblChildren, 'stts');
+    final stszBox = _findBox(stblChildren, 'stsz');
+    final stscBox = _findBox(stblChildren, 'stsc');
+    final stcoBox = _findBox(stblChildren, 'stco');
+    final co64Box = _findBox(stblChildren, 'co64');
 
     if (sttsBox == null || stszBox == null || stscBox == null) return [];
     if (stcoBox == null && co64Box == null) return [];
 
+    const maxChapterSamples = 100000;
+
     // Sample durations from stts
-    final sttsBytes = await readFileSlice(raf, sttsBox.dataStart, sttsBox.dataSize);
+    final sttsBytes = await readFileSlice(
+      raf,
+      sttsBox.dataStart,
+      sttsBox.dataSize.clamp(0, 4 * 1024 * 1024),
+      fileLength: fileLen,
+    );
     if (sttsBytes.length < 8) return [];
-    final sttsCount = readUint32BEAt(sttsBytes, 4);
+    final sttsCount = readUint32BEAt(sttsBytes, 4).clamp(0, maxChapterSamples);
     final sampleDurations = <int>[];
     var p = 8;
-    for (var i = 0; i < sttsCount && p + 8 <= sttsBytes.length; i++) {
+    for (var i = 0;
+        i < sttsCount &&
+            p + 8 <= sttsBytes.length &&
+            sampleDurations.length < maxChapterSamples;
+        i++) {
       final count = readUint32BEAt(sttsBytes, p);
       final delta = readUint32BEAt(sttsBytes, p + 4);
       p += 8;
-      for (var j = 0; j < count; j++) {
+      for (var j = 0;
+          j < count && sampleDurations.length < maxChapterSamples;
+          j++) {
         sampleDurations.add(delta);
       }
     }
 
     // Sample sizes from stsz
-    final stszBytes = await readFileSlice(raf, stszBox.dataStart, stszBox.dataSize);
+    final stszBytes = await readFileSlice(
+      raf,
+      stszBox.dataStart,
+      stszBox.dataSize.clamp(0, 4 * 1024 * 1024),
+      fileLength: fileLen,
+    );
     if (stszBytes.length < 12) return [];
     final uniformSize = readUint32BEAt(stszBytes, 4);
-    final sampleCount = readUint32BEAt(stszBytes, 8);
+    final sampleCount =
+        readUint32BEAt(stszBytes, 8).clamp(0, maxChapterSamples);
     final sampleSizes = <int>[];
     if (uniformSize > 0) {
       for (var i = 0; i < sampleCount; i++) {
@@ -350,32 +478,35 @@ class Mp4Parser {
 
     // Chunk offsets from stco/co64
     final chunkOffsets = <int>[];
-    if (stcoBox != null) {
-      final b = await readFileSlice(raf, stcoBox.dataStart, stcoBox.dataSize);
+    final offsetBox = stcoBox ?? co64Box;
+    if (offsetBox != null) {
+      final is64 = stcoBox == null;
+      final entryBytes = is64 ? 8 : 4;
+      final b = await readFileSlice(
+        raf,
+        offsetBox.dataStart,
+        offsetBox.dataSize.clamp(0, 4 * 1024 * 1024),
+        fileLength: fileLen,
+      );
       if (b.length >= 8) {
-        final count = readUint32BEAt(b, 4);
+        final count = readUint32BEAt(b, 4).clamp(0, maxChapterSamples);
         var cp = 8;
-        for (var i = 0; i < count && cp + 4 <= b.length; i++) {
-          chunkOffsets.add(readUint32BEAt(b, cp));
-          cp += 4;
-        }
-      }
-    } else if (co64Box != null) {
-      final b = await readFileSlice(raf, co64Box.dataStart, co64Box.dataSize);
-      if (b.length >= 8) {
-        final count = readUint32BEAt(b, 4);
-        var cp = 8;
-        for (var i = 0; i < count && cp + 8 <= b.length; i++) {
-          chunkOffsets.add(readUint64BEAt(b, cp));
-          cp += 8;
+        for (var i = 0; i < count && cp + entryBytes <= b.length; i++) {
+          chunkOffsets.add(is64 ? readUint64BEAt(b, cp) : readUint32BEAt(b, cp));
+          cp += entryBytes;
         }
       }
     }
 
     // Sample-to-chunk mapping (stsc)
-    final stscBytes = await readFileSlice(raf, stscBox.dataStart, stscBox.dataSize);
+    final stscBytes = await readFileSlice(
+      raf,
+      stscBox.dataStart,
+      stscBox.dataSize.clamp(0, 4 * 1024 * 1024),
+      fileLength: fileLen,
+    );
     if (stscBytes.length < 8) return [];
-    final stscCount = readUint32BEAt(stscBytes, 4);
+    final stscCount = readUint32BEAt(stscBytes, 4).clamp(0, maxChapterSamples);
     final stscEntries = <(int firstChunk, int samplesPerChunk)>[];
     var scp = 8;
     for (var i = 0; i < stscCount && scp + 12 <= stscBytes.length; i++) {
@@ -406,11 +537,10 @@ class Mp4Parser {
       }
     }
 
-    final count = [
+    final count = math.min(
       sampleDurations.length,
-      sampleSizes.length,
-      sampleOffsets.length,
-    ].reduce((a, b) => a < b ? a : b);
+      math.min(sampleSizes.length, sampleOffsets.length),
+    );
 
     final rawChapters = <(int startMs, String title)>[];
     var runningTicks = 0;
@@ -419,62 +549,71 @@ class Mp4Parser {
       runningTicks += sampleDurations[i];
 
       final size = sampleSizes[i];
-      if (size < 2 || size > 4096) continue;
-      final sampleData = await readFileSlice(raf, sampleOffsets[i], size);
-      if (sampleData.length < 2) continue;
+      if (size < 2 || size > 4096) {
+        rawChapters.add((startMs, 'Chapter ${i + 1}'));
+        continue;
+      }
+      final sampleData = await readFileSlice(
+        raf,
+        sampleOffsets[i],
+        size,
+        fileLength: fileLen,
+      );
+      if (sampleData.length < 2) {
+        rawChapters.add((startMs, 'Chapter ${i + 1}'));
+        continue;
+      }
 
       final textLen = (sampleData[0] << 8) | sampleData[1];
-      if (textLen <= 0 || 2 + textLen > sampleData.length) continue;
+      if (textLen <= 0 || 2 + textLen > sampleData.length) {
+        rawChapters.add((startMs, 'Chapter ${i + 1}'));
+        continue;
+      }
       final textBytes = Uint8List.sublistView(sampleData, 2, 2 + textLen);
-      final title = (textBytes.length >= 2 &&
-              ((textBytes[0] == 0xFE && textBytes[1] == 0xFF) ||
-                  (textBytes[0] == 0xFF && textBytes[1] == 0xFE)))
-          ? decodeId3Text(1, textBytes)
-          : utf8.decode(textBytes, allowMalformed: true).trim();
+      final title = ((textBytes.length >= 2 &&
+                  ((textBytes[0] == 0xFE && textBytes[1] == 0xFF) ||
+                      (textBytes[0] == 0xFF && textBytes[1] == 0xFE)))
+              ? decodeId3Text(1, textBytes)
+              : utf8.decode(textBytes, allowMalformed: true))
+          .replaceAll('\u0000', '')
+          .trim();
 
       rawChapters.add((startMs, title.isEmpty ? 'Chapter ${i + 1}' : title));
     }
 
-    return _finalizeChapterDurations(rawChapters, totalDurationMs);
-  }
-
-  static List<ExtractedChapter> _finalizeChapterDurations(
-    List<(int startMs, String title)> raw,
-    int totalDurationMs,
-  ) {
-    if (raw.isEmpty) return const [];
-    final out = <ExtractedChapter>[];
-    for (var i = 0; i < raw.length; i++) {
-      final start = raw[i].$1;
-      final nextStart = i + 1 < raw.length ? raw[i + 1].$1 : totalDurationMs;
-      final dur = (nextStart - start).clamp(0, 1 << 30);
-      out.add(
-        ExtractedChapter(
-          title: raw[i].$2.isEmpty ? 'Chapter ${i + 1}' : raw[i].$2,
-          startOffsetMs: start,
-          durationMs: dur,
-        ),
-      );
-    }
-    return out;
+    return finalizeChapterDurations(rawChapters, totalDurationMs);
   }
 
   static Future<List<_Mp4Box>> _readBoxes(
     RandomAccessFile raf,
     int start,
-    int end,
-  ) async {
+    int end, {
+    int? fileLength,
+  }) async {
     final boxes = <_Mp4Box>[];
     var pos = start;
     while (pos + 8 <= end) {
-      final header = await readFileSlice(raf, pos, 8);
+      final header = await readFileSlice(
+        raf,
+        pos,
+        8,
+        fileLength: fileLength,
+      );
       if (header.length < 8) break;
       var size = readUint32BEAt(header, 0);
-      final type = latin1.decode(header.sublist(4, 8), allowInvalid: true);
+      final type = latin1.decode(
+        Uint8List.sublistView(header, 4, 8),
+        allowInvalid: true,
+      );
       var headerLen = 8;
 
       if (size == 1) {
-        final ext = await readFileSlice(raf, pos + 8, 8);
+        final ext = await readFileSlice(
+          raf,
+          pos + 8,
+          8,
+          fileLength: fileLength,
+        );
         if (ext.length < 8) break;
         size = readUint64BEAt(ext, 0);
         headerLen = 16;

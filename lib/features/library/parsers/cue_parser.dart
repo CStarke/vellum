@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'parser_utils.dart';
@@ -17,11 +18,32 @@ class CueSheetData {
 }
 
 class CueParser {
+  static final RegExp _lineSplitRe = RegExp(r'\r?\n');
+  static final RegExp _fileRe = RegExp(r'^FILE\s+"([^"]+)"', caseSensitive: false);
+  static final RegExp _fileUnquotedRe =
+      RegExp(r'^FILE\s+(\S+)', caseSensitive: false);
+  static final RegExp _titleRe =
+      RegExp(r'^TITLE\s+"?(.+?)"?$', caseSensitive: false);
+  static final RegExp _performerRe =
+      RegExp(r'^PERFORMER\s+"?(.+?)"?$', caseSensitive: false);
+  static final RegExp _trackRe =
+      RegExp(r'^TRACK\s+(\d+)\s+AUDIO', caseSensitive: false);
+  static final RegExp _indexRe = RegExp(
+    r'^INDEX\s+0*1\s+(\d+):(\d{1,2}):(\d{1,2})',
+    caseSensitive: false,
+  );
+
   static Future<CueSheetData> parseFile(
     String cuePath, {
     int totalAudioDurationMs = 0,
   }) async {
-    final content = await File(cuePath).readAsString();
+    final bytes = await File(cuePath).readAsBytes();
+    String content;
+    try {
+      content = utf8.decode(bytes);
+    } on FormatException {
+      content = latin1.decode(bytes, allowInvalid: true);
+    }
     return parseString(
       content,
       totalAudioDurationMs: totalAudioDurationMs,
@@ -32,43 +54,34 @@ class CueParser {
     String content, {
     int totalAudioDurationMs = 0,
   }) {
+    final cleanContent =
+        content.startsWith('\uFEFF') ? content.substring(1) : content;
     String? albumTitle;
     String? albumPerformer;
+    String? trackPerformerFallback;
     String? targetFile;
 
     final tracks = <_RawCueTrack>[];
     _RawCueTrack? current;
 
-    final fileRe = RegExp(r'^FILE\s+"([^"]+)"', caseSensitive: false);
-    final fileUnquotedRe = RegExp(r'^FILE\s+(\S+)', caseSensitive: false);
-    final titleRe = RegExp(r'^TITLE\s+"?(.+?)"?$', caseSensitive: false);
-    final performerRe =
-        RegExp(r'^PERFORMER\s+"?(.+?)"?$', caseSensitive: false);
-    final trackRe =
-        RegExp(r'^TRACK\s+(\d+)\s+AUDIO', caseSensitive: false);
-    final indexRe = RegExp(
-      r'^INDEX\s+01\s+(\d+):(\d{2}):(\d{2})',
-      caseSensitive: false,
-    );
-
-    for (final rawLine in content.split(RegExp(r'\r?\n'))) {
+    for (final rawLine in cleanContent.split(_lineSplitRe)) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
 
-      final fm = fileRe.firstMatch(line) ?? fileUnquotedRe.firstMatch(line);
+      final fm = _fileRe.firstMatch(line) ?? _fileUnquotedRe.firstMatch(line);
       if (fm != null) {
         targetFile ??= fm.group(1);
         continue;
       }
 
-      final trk = trackRe.firstMatch(line);
+      final trk = _trackRe.firstMatch(line);
       if (trk != null) {
         current = _RawCueTrack(index: int.parse(trk.group(1)!));
         tracks.add(current);
         continue;
       }
 
-      final ttl = titleRe.firstMatch(line);
+      final ttl = _titleRe.firstMatch(line);
       if (ttl != null) {
         if (current == null) {
           albumTitle ??= ttl.group(1)!.trim();
@@ -78,15 +91,20 @@ class CueParser {
         continue;
       }
 
-      final perf = performerRe.firstMatch(line);
+      final perf = _performerRe.firstMatch(line);
       if (perf != null) {
-        if (current == null) {
-          albumPerformer ??= perf.group(1)!.trim();
+        final name = perf.group(1)!.trim();
+        if (name.isNotEmpty) {
+          if (current == null) {
+            albumPerformer ??= name;
+          } else {
+            trackPerformerFallback ??= name;
+          }
         }
         continue;
       }
 
-      final idx = indexRe.firstMatch(line);
+      final idx = _indexRe.firstMatch(line);
       if (idx != null && current != null) {
         final mins = int.parse(idx.group(1)!);
         final secs = int.parse(idx.group(2)!);
@@ -97,30 +115,27 @@ class CueParser {
     }
 
     final valid = tracks.where((t) => t.startMs != null).toList()
-      ..sort((a, b) => a.startMs!.compareTo(b.startMs!));
+      ..sort((a, b) {
+        final cmp = a.startMs!.compareTo(b.startMs!);
+        return cmp != 0 ? cmp : a.index.compareTo(b.index);
+      });
 
-    final chapters = <ExtractedChapter>[];
-    for (var i = 0; i < valid.length; i++) {
-      final cur = valid[i];
-      final start = cur.startMs!;
-      final nextStart = i + 1 < valid.length
-          ? valid[i + 1].startMs!
-          : totalAudioDurationMs;
-      final dur = nextStart > start ? nextStart - start : 0;
-      chapters.add(
-        ExtractedChapter(
-          title: (cur.title != null && cur.title!.isNotEmpty)
-              ? cur.title!
-              : 'Chapter ${i + 1}',
-          startOffsetMs: start,
-          durationMs: dur,
-        ),
-      );
-    }
+    final chapters = finalizeChapterDurations(
+      [
+        for (var i = 0; i < valid.length; i++)
+          (
+            valid[i].startMs!,
+            (valid[i].title != null && valid[i].title!.isNotEmpty)
+                ? valid[i].title!
+                : 'Chapter ${i + 1}',
+          ),
+      ],
+      totalAudioDurationMs,
+    );
 
     return CueSheetData(
       albumTitle: albumTitle,
-      performer: albumPerformer,
+      performer: albumPerformer ?? trackPerformerFallback,
       targetAudioFileName: targetFile,
       chapters: chapters,
     );

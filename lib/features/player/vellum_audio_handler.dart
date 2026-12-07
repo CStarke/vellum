@@ -10,6 +10,8 @@ import '../../core/db/vellum_database.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/title_cleaner.dart';
 import 'book_timeline.dart';
+import 'sleep_timer.dart';
+import 'smart_rewind.dart';
 
 class ActivePlaybackSnapshot {
   const ActivePlaybackSnapshot({
@@ -50,11 +52,14 @@ class ActivePlaybackSnapshot {
 }
 
 class VellumAudioHandler extends BaseAudioHandler {
-  VellumAudioHandler._(this._db) {
-    _bindPlayerStreams();
+  VellumAudioHandler._(this._db, {this.onEnsureReadPermission}) {
+    _bindStreams();
   }
 
+  static const int _persistIntervalMs = 3500;
+
   final VellumDatabase _db;
+  final Future<bool> Function(String filePath)? onEnsureReadPermission;
   final AudioPlayer _player = AudioPlayer();
 
   final StreamController<ActivePlaybackSnapshot> _snapshotController =
@@ -77,14 +82,59 @@ class VellumAudioHandler extends BaseAudioHandler {
   AppSettings _settings = const AppSettings();
   int _lastPersistedAtMs = 0;
   int _lastChapterIdx = 0;
-  bool _playerPrepared = false;
+  bool _sourceReady = false;
+  bool _wasPlaying = false;
+  bool _disposed = false;
+  Future<void> _commandQueue = Future.value();
+
+  final SmartRewindPolicy _smartRewind = SmartRewindPolicy();
+  SleepTimerController? _sleepTimerController;
+  SleepTimerController get _sleepTimer => _sleepTimerController ??=
+      SleepTimerController(onExpire: _onSleepTimerExpired);
+
+  SleepTimerState get currentSleepTimer => _sleepTimer.currentState;
+  Stream<SleepTimerState> get sleepTimerStream => _sleepTimer.stream;
+
+  void setSleepTimer(Duration duration) => _sleepTimer.startCountdown(duration);
+
+  void extendSleepTimer(Duration delta) => _sleepTimer.extend(delta);
+
+  void setSleepTimerEndOfChapter() => _sleepTimer.startEndOfChapter(
+        bookId: _currentBook?.book.id,
+        chapterIndex: _snapshot.currentChapterIndex,
+      );
+
+  void cancelSleepTimer() => _sleepTimer.cancel();
+
+  Future<void> _onSleepTimerExpired() async {
+    if (_player.playing) {
+      await pause();
+    }
+  }
 
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<PlayerState>? _stateSub;
   StreamSubscription<int?>? _idxSub;
   StreamSubscription<Duration?>? _durSub;
+  StreamSubscription<AppSettings>? _settingsSub;
+  StreamSubscription<Set<String>?>? _booksSub;
 
-  static Future<VellumAudioHandler> create(VellumDatabase db) async {
+  Future<void> _enqueue(Future<void> Function() action) {
+    final next = _commandQueue
+        .catchError((Object _, StackTrace _) {})
+        .then((_) async {
+      if (!_disposed) {
+        await action();
+      }
+    });
+    _commandQueue = next;
+    return next;
+  }
+
+  static Future<VellumAudioHandler> create(
+    VellumDatabase db, {
+    Future<bool> Function(String filePath)? onEnsureReadPermission,
+  }) async {
     if (Platform.isWindows || Platform.isLinux) {
       JustAudioMediaKit.title = 'Vellum';
       JustAudioMediaKit.ensureInitialized(
@@ -93,11 +143,15 @@ class VellumAudioHandler extends BaseAudioHandler {
       );
     }
 
+    late final VellumAudioHandler handler;
     if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
       final session = await AudioSession.instance;
       await session.configure(const AudioSessionConfiguration.speech());
-      final handler = await AudioService.init<VellumAudioHandler>(
-        builder: () => VellumAudioHandler._(db),
+      handler = await AudioService.init<VellumAudioHandler>(
+        builder: () => VellumAudioHandler._(
+          db,
+          onEnsureReadPermission: onEnsureReadPermission,
+        ),
         config: const AudioServiceConfig(
           androidNotificationChannelId: 'dev.vellum.vellum.playback',
           androidNotificationChannelName: 'Vellum Playback',
@@ -105,150 +159,251 @@ class VellumAudioHandler extends BaseAudioHandler {
           androidStopForegroundOnPause: true,
         ),
       );
-      await handler.refreshSettings();
-      await handler.restoreLastPlayedBook();
-      return handler;
+    } else {
+      handler = VellumAudioHandler._(
+        db,
+        onEnsureReadPermission: onEnsureReadPermission,
+      );
     }
 
-    final handler = VellumAudioHandler._(db);
-    await handler.refreshSettings();
-    await handler.restoreLastPlayedBook();
+    await handler._initializeFromDb();
     return handler;
   }
 
-  Future<void> restoreLastPlayedBook() async {
-    final last = await _db.getMostRecentlyPlayedBook();
-    if (last == null || last.chapters.isEmpty) return;
+  Future<void> _initializeFromDb() => _enqueue(() async {
+        _settings = await _db.getSettings();
+        final last = await _db.getMostRecentlyPlayedBook();
+        if (last != null && last.chapters.isNotEmpty) {
+          _currentBook = last;
+          _timeline = BookTimeline(last.chapters);
+          final target =
+              _timeline!.fromGlobalMs(last.playbackState?.globalPositionMs ?? 0);
+          _lastChapterIdx = target.chapterIndex;
+          _sourceReady = false;
+          _wasPlaying = false;
+          _smartRewind.markColdRestore(globalPositionMs: target.globalPositionMs);
+          _syncOutputs(explicitTarget: target, isLoading: false);
+        } else {
+          _publishAudioServiceState();
+        }
+      });
 
-    _currentBook = last;
-    _timeline = BookTimeline(last.chapters);
-    final initialGlobal = last.playbackState?.globalPositionMs ?? 0;
-    final target = _timeline!.fromGlobalMs(initialGlobal);
-    _lastChapterIdx = target.chapterIndex;
-    _playerPrepared = false;
-
-    _setSnapshot(
-      ActivePlaybackSnapshot(
-        book: last,
-        timeline: _timeline,
-        currentChapterIndex: target.chapterIndex,
-        positionInChapterMs: target.positionInChapterMs,
-        globalPositionMs: target.globalPositionMs,
-        isPlaying: false,
-        isLoading: false,
-      ),
+  void _bindStreams() {
+    _settingsSub = _db.settingsChanges.listen(
+      (updated) {
+        if (_disposed) return;
+        _settings = updated;
+        _publishAudioServiceState();
+      },
+      onError: (Object _, StackTrace _) {},
     );
-    _updateMediaItemForChapter(target.chapterIndex);
-    _publishAudioServiceState();
+    _booksSub = _db.bookChanges.listen(
+      (changedBookIds) {
+        final activeId = _currentBook?.book.id;
+        if (_disposed || activeId == null) return;
+        if (changedBookIds == null || changedBookIds.contains(activeId)) {
+          unawaited(
+            _enqueue(() => _syncActiveBookFromDbLocked(activeId))
+                .catchError((Object _, StackTrace _) {}),
+          );
+        }
+      },
+      onError: (Object _, StackTrace _) {},
+    );
+    _posSub = _player.positionStream.listen(
+      _onPositionTick,
+      onError: (Object _, StackTrace _) {},
+    );
+    _stateSub = _player.playerStateStream.listen(
+      (playerState) {
+        if (!_sourceReady || _disposed) return;
+        if (playerState.processingState == ProcessingState.completed) {
+          _wasPlaying = false;
+          _smartRewind.reset();
+          unawaited(
+            _enqueue(_handleBookCompletedLocked)
+                .catchError((Object _, StackTrace _) {}),
+          );
+        } else if (playerState.playing) {
+          _wasPlaying = true;
+        } else if (_wasPlaying) {
+          _wasPlaying = false;
+          _smartRewind.markPaused();
+          unawaited(
+            _enqueue(() => _persistCurrentSpotLocked(force: true))
+                .catchError((Object _, StackTrace _) {}),
+          );
+        }
+        _syncOutputs(publishMediaItem: false);
+      },
+      onError: (Object _, StackTrace _) {},
+    );
+    _idxSub = _player.currentIndexStream.listen(
+      _handleChapterIndexChanged,
+      onError: (Object _, StackTrace _) {},
+    );
+    _durSub = _player.durationStream.listen(
+      (dur) {
+        if (!_sourceReady || _disposed || dur == null || dur.inMilliseconds <= 0) {
+          return;
+        }
+        unawaited(
+          _enqueue(() => _maybeSyncMeasuredDurationLocked(dur.inMilliseconds))
+              .catchError((Object _, StackTrace _) {}),
+        );
+      },
+      onError: (Object _, StackTrace _) {},
+    );
   }
 
-  Future<void> clearIfBookMissing() async {
+  Future<void> _syncActiveBookFromDbLocked(String bookId) async {
     final current = _currentBook;
-    if (current == null) return;
-    final exists = await _db.getBookWithDetails(current.book.id);
-    if (exists == null) {
-      await _player.stop();
-      _currentBook = null;
-      _timeline = null;
-      _playerPrepared = false;
-      _setSnapshot(const ActivePlaybackSnapshot());
+    if (_disposed || current == null || current.book.id != bookId) return;
+
+    final refreshed = await _db.getBookWithDetails(bookId);
+    if (_disposed || _currentBook?.book.id != bookId) return;
+
+    if (refreshed == null) {
+      await _clearActiveBookLocked();
+      return;
+    }
+
+    final metadataOrChaptersChanged =
+        !_sameBookCatalog(current, refreshed);
+    _currentBook = refreshed;
+    if (metadataOrChaptersChanged) {
+      _timeline = BookTimeline(refreshed.chapters);
+      _syncOutputs();
     }
   }
 
-  Future<bool> _ensurePlayerPrepared() async {
-    if (_playerPrepared) return true;
-    final book = _currentBook;
-    if (book == null || book.chapters.isEmpty) return false;
-    await openBook(
-      book,
-      autoPlay: false,
-      overrideGlobalMs: _snapshot.globalPositionMs,
-    );
-    return _playerPrepared;
-  }
-
-  Future<void> refreshSettings() async {
-    _settings = await _db.getSettings();
-    _publishAudioServiceState();
-  }
-
-  void updateCurrentBookMetadata(Book updatedBook) {
-    final current = _currentBook;
-    if (current == null || current.book.id != updatedBook.id) return;
-    final updatedDetails = BookWithDetails(
-      book: updatedBook,
-      chapters: current.chapters,
-      playbackState: current.playbackState,
-      bookmarks: current.bookmarks,
-    );
-    _currentBook = updatedDetails;
-    _setSnapshot(
-      ActivePlaybackSnapshot(
-        book: updatedDetails,
-        timeline: _snapshot.timeline,
-        currentChapterIndex: _snapshot.currentChapterIndex,
-        positionInChapterMs: _snapshot.positionInChapterMs,
-        globalPositionMs: _snapshot.globalPositionMs,
-        isPlaying: _snapshot.isPlaying,
-        isLoading: _snapshot.isLoading,
-        errorMessage: _snapshot.errorMessage,
-      ),
-    );
-    _updateMediaItemForChapter(_snapshot.currentChapterIndex);
-  }
-
-  void _bindPlayerStreams() {
-    _posSub = _player.positionStream.listen((pos) {
-      _onPositionTick(pos);
-    });
-    _stateSub = _player.playerStateStream.listen((playerState) {
-      if (playerState.processingState == ProcessingState.completed) {
-        _handleBookCompleted();
+  bool _sameBookCatalog(BookWithDetails a, BookWithDetails b) {
+    if (a.book != b.book ||
+        a.chapters.length != b.chapters.length ||
+        a.bookmarks.length != b.bookmarks.length) {
+      return false;
+    }
+    for (var i = 0; i < a.chapters.length; i++) {
+      if (a.chapters[i].durationMs != b.chapters[i].durationMs ||
+          a.chapters[i].title != b.chapters[i].title) {
+        return false;
       }
-      _emitSnapshot();
-      _publishAudioServiceState();
-    });
-    _idxSub = _player.currentIndexStream.listen((idx) {
-      _handleChapterIndexChanged(idx);
-    });
-    _durSub = _player.durationStream.listen((dur) {
-      _maybeSyncMeasuredDuration(dur);
-    });
+    }
+    return true;
+  }
+
+  Future<void> _clearActiveBookLocked() async {
+    _sourceReady = false;
+    _wasPlaying = false;
+    _lastChapterIdx = 0;
+    _smartRewind.reset();
+    _sleepTimer.cancel();
+    await _player.stop();
+    _currentBook = null;
+    _timeline = null;
+    mediaItem.add(null);
+    _setSnapshot(const ActivePlaybackSnapshot());
+    _publishAudioServiceState();
   }
 
   Future<void> openBook(
     BookWithDetails details, {
     bool autoPlay = true,
     int? overrideGlobalMs,
+  }) =>
+      _enqueue(() => _openBookLocked(
+            details,
+            autoPlay: autoPlay,
+            overrideGlobalMs: overrideGlobalMs,
+          ));
+
+  Future<void> _openBookLocked(
+    BookWithDetails details, {
+    required bool autoPlay,
+    int? overrideGlobalMs,
   }) async {
-    if (details.chapters.isEmpty) return;
+    if (_disposed || details.chapters.isEmpty) return;
 
-    // Persist previous book before switching.
-    await persistCurrentSpot(force: true);
+    // Persist previous active book before switching.
+    if (_sourceReady) {
+      await _persistCurrentSpotLocked(force: true);
+      if (_disposed) return;
+    }
 
-    _currentBook = details;
-    _timeline = BookTimeline(details.chapters);
-    _settings = await _db.getSettings();
-
+    final nextTimeline = BookTimeline(details.chapters);
     final initialGlobal =
         overrideGlobalMs ?? details.playbackState?.globalPositionMs ?? 0;
-    final target = _timeline!.fromGlobalMs(initialGlobal);
+    final initialTarget = nextTimeline.fromGlobalMs(initialGlobal);
+
+    if (overrideGlobalMs != null) {
+      _smartRewind.markExplicitSeek();
+    } else {
+      _smartRewind.markColdRestore(
+        globalPositionMs: initialTarget.globalPositionMs,
+      );
+    }
+
+    final effectiveGlobalMs = autoPlay
+        ? (_smartRewind.consumeResumeGlobalMs(
+              currentGlobalMs: initialTarget.globalPositionMs,
+            ) ??
+            initialTarget.globalPositionMs)
+        : initialTarget.globalPositionMs;
+    final target = nextTimeline.fromGlobalMs(effectiveGlobalMs);
+
+    final prepared = await _prepareSourceLocked(details, nextTimeline, target);
+    if (!prepared || _disposed) return;
+
+    if (autoPlay) {
+      await _startPlayingLocked();
+    } else if (overrideGlobalMs != null || details.playbackState == null) {
+      await _persistCurrentSpotLocked(force: true, explicitTarget: target);
+    }
+  }
+
+  /// Prepares [_player] with [details] positioned at [target] without touching
+  /// smart-rewind policy. Returns `true` when ready.
+  Future<bool> _prepareSourceLocked(
+    BookWithDetails details,
+    BookTimeline timeline,
+    TimelineTarget target,
+  ) async {
+    _sourceReady = false;
+    _wasPlaying = false;
+    if (_player.playing) {
+      await _player.pause();
+      if (_disposed) return false;
+    }
+
+    _currentBook = details;
+    _timeline = timeline;
     _lastChapterIdx = target.chapterIndex;
 
-    _setSnapshot(
-      ActivePlaybackSnapshot(
-        book: details,
-        timeline: _timeline,
-        currentChapterIndex: target.chapterIndex,
-        positionInChapterMs: target.positionInChapterMs,
-        globalPositionMs: target.globalPositionMs,
-        isPlaying: false,
-        isLoading: true,
-      ),
-    );
+    if (_sleepTimer.currentState.mode == SleepTimerMode.endOfChapter &&
+        _sleepTimer.currentState.armedBookId != details.book.id) {
+      _sleepTimer.cancel();
+    } else {
+      _sleepTimer.onManualNavigation(
+        bookId: details.book.id,
+        chapterIndex: target.chapterIndex,
+      );
+    }
+
+    _syncOutputs(explicitTarget: target, isLoading: true, publishMediaItem: false);
 
     try {
-      if (_timeline!.isSingleFile) {
+      final permissionHook = onEnsureReadPermission;
+      if (permissionHook != null && Platform.isAndroid) {
+        final permitted = await permissionHook(details.chapters.first.filePath);
+        if (_disposed) return false;
+        if (!permitted) {
+          throw const FileSystemException(
+            'Storage permission denied. Allow Audio or All files access in Settings.',
+          );
+        }
+      }
+
+      if (timeline.isSingleFile) {
         await _player.setFilePath(
           details.chapters.first.filePath,
           initialPosition: Duration(milliseconds: target.fileSeekPositionMs),
@@ -267,64 +422,134 @@ class VellumAudioHandler extends BaseAudioHandler {
           initialPosition: Duration(milliseconds: target.fileSeekPositionMs),
         );
       }
+      if (_disposed) return false;
 
-      _playerPrepared = true;
-      _updateMediaItemForChapter(target.chapterIndex);
-      _emitSnapshot(isLoading: false);
-      _publishAudioServiceState();
-
-      if (autoPlay) {
-        await play();
-      }
+      _sourceReady = true;
+      _syncOutputs(explicitTarget: target, isLoading: false, clearError: true);
+      return true;
     } catch (e) {
-      _playerPrepared = false;
+      if (_disposed) return false;
+      _sourceReady = false;
+      final rawErr = e.toString();
+      final isPermError =
+          rawErr.contains('EACCES') || rawErr.contains('Permission denied');
       _setSnapshot(
         ActivePlaybackSnapshot(
-          book: details,
+          book: _currentBook,
           timeline: _timeline,
           currentChapterIndex: target.chapterIndex,
           positionInChapterMs: target.positionInChapterMs,
           globalPositionMs: target.globalPositionMs,
           isPlaying: false,
           isLoading: false,
-          errorMessage: 'Unable to open audio file: $e',
+          errorMessage: isPermError
+              ? 'Permission denied reading audio file. Allow Audio or All files access in Settings and retry.'
+              : 'Unable to open audio file: $e',
         ),
       );
+      _publishAudioServiceState();
+      return false;
     }
   }
 
+  Future<bool> _ensureSourceReadyLocked() async {
+    if (_sourceReady) return true;
+    final book = _currentBook;
+    final timeline = _timeline;
+    if (book == null || timeline == null || book.chapters.isEmpty) {
+      return false;
+    }
+    final target = timeline.fromGlobalMs(_snapshot.globalPositionMs);
+    return _prepareSourceLocked(book, timeline, target);
+  }
+
   @override
-  Future<void> play() async {
-    if (!await _ensurePlayerPrepared()) return;
+  Future<void> play() => _enqueue(_playLocked);
+
+  Future<void> _playLocked() async {
+    if (_disposed) return;
+
+    if (!_sourceReady) {
+      final book = _currentBook;
+      final timeline = _timeline;
+      if (book == null || timeline == null || book.chapters.isEmpty) return;
+      final rewoundMs = _smartRewind.consumeResumeGlobalMs(
+        currentGlobalMs: _snapshot.globalPositionMs,
+      );
+      final target = timeline.fromGlobalMs(rewoundMs ?? _snapshot.globalPositionMs);
+      final prepared = await _prepareSourceLocked(book, timeline, target);
+      if (!prepared || _disposed) return;
+    } else if (_player.processingState == ProcessingState.completed) {
+      final timeline = _timeline;
+      if (timeline != null && timeline.chapters.isNotEmpty) {
+        _smartRewind.reset();
+        await _seekToTargetLocked(timeline.fromChapter(0));
+      }
+    } else if (!_player.playing) {
+      final timeline = _timeline;
+      final rewoundMs = _smartRewind.consumeResumeGlobalMs(
+        currentGlobalMs: _snapshot.globalPositionMs,
+      );
+      if (rewoundMs != null &&
+          rewoundMs != _snapshot.globalPositionMs &&
+          timeline != null) {
+        await _seekToTargetLocked(
+          timeline.fromGlobalMs(rewoundMs),
+          updateSleepTimer: false,
+        );
+      }
+    }
+
+    await _startPlayingLocked();
+  }
+
+  Future<void> _startPlayingLocked() async {
     await _player.play();
-    _emitSnapshot();
-    _publishAudioServiceState();
+    _syncOutputs(clearError: true);
+    await _persistCurrentSpotLocked(force: true);
   }
 
   @override
-  Future<void> pause() async {
-    await _player.pause();
-    await persistCurrentSpot(force: true);
-    _emitSnapshot();
-    _publishAudioServiceState();
-  }
+  Future<void> pause() => _enqueue(() async {
+        if (_disposed) return;
+        final wasPlaying = _player.playing || _wasPlaying;
+        _wasPlaying = false;
+        if (wasPlaying) {
+          _smartRewind.markPaused();
+        }
+        await _player.pause();
+        await _persistCurrentSpotLocked(force: true);
+        _syncOutputs(publishMediaItem: false);
+      });
 
   @override
-  Future<void> stop() async {
-    await persistCurrentSpot(force: true);
+  Future<void> stop() => _enqueue(_stopLocked);
+
+  Future<void> _stopLocked() async {
+    if (_disposed) return;
+    _wasPlaying = false;
+    _smartRewind.reset();
+    // Persist the current position while source state is still active.
+    if (_sourceReady) {
+      await _persistCurrentSpotLocked(force: true);
+    }
+    _sourceReady = false;
     await _player.stop();
     await super.stop();
+    _syncOutputs(publishMediaItem: false);
   }
 
   @override
-  Future<void> rewind() async {
-    await skipBy(-_settings.skipBackSeconds);
+  Future<void> onTaskRemoved() async {
+    await stop();
+    await super.onTaskRemoved();
   }
 
   @override
-  Future<void> fastForward() async {
-    await skipBy(_settings.skipForwardSeconds);
-  }
+  Future<void> rewind() => skipBy(-_settings.skipBackSeconds);
+
+  @override
+  Future<void> fastForward() => skipBy(_settings.skipForwardSeconds);
 
   @override
   Future<void> skipToPrevious() => jumpToPreviousChapter();
@@ -333,74 +558,99 @@ class VellumAudioHandler extends BaseAudioHandler {
   Future<void> skipToNext() => jumpToNextChapter();
 
   @override
-  Future<void> seek(Duration position) async {
-    final timeline = _timeline;
-    if (timeline == null) return;
-    if (timeline.isSingleFile) {
-      await seekGlobal(position.inMilliseconds);
-    } else {
-      final idx = (_player.currentIndex ?? _lastChapterIdx)
-          .clamp(0, timeline.chapters.length - 1);
-      final targetGlobal = timeline.toGlobalMs(idx, position.inMilliseconds);
-      await seekGlobal(targetGlobal);
-    }
-  }
+  Future<void> seek(Duration position) => _enqueue(() async {
+        if (!await _ensureSourceReadyLocked()) return;
+        final timeline = _timeline;
+        if (timeline == null || timeline.chapters.isEmpty) return;
+        final idx = timeline.isSingleFile
+            ? _snapshot.currentChapterIndex.clamp(0, timeline.chapters.length - 1)
+            : (_player.currentIndex ?? _lastChapterIdx)
+                .clamp(0, timeline.chapters.length - 1);
+        _smartRewind.markExplicitSeek();
+        await _seekToTargetLocked(
+          timeline.fromChapter(idx, position.inMilliseconds),
+        );
+      });
 
-  Future<void> skipBy(int deltaSeconds) async {
-    if (!await _ensurePlayerPrepared()) return;
-    final timeline = _timeline;
-    if (timeline == null) return;
-    final currentGlobal = _snapshot.globalPositionMs;
-    final target = timeline.skipBy(currentGlobal, deltaSeconds);
-    await _seekToTarget(target);
-  }
+  Future<void> skipBy(int deltaSeconds) => _enqueue(() async {
+        if (!await _ensureSourceReadyLocked()) return;
+        final timeline = _timeline;
+        if (timeline == null) return;
+        _smartRewind.markExplicitSeek();
+        await _seekToTargetLocked(
+          timeline.skipBy(_snapshot.globalPositionMs, deltaSeconds),
+        );
+      });
 
-  Future<void> seekGlobal(int globalPositionMs) async {
-    if (!await _ensurePlayerPrepared()) return;
-    final timeline = _timeline;
-    if (timeline == null) return;
-    final target = timeline.fromGlobalMs(globalPositionMs);
-    await _seekToTarget(target);
-  }
+  Future<void> seekGlobal(int globalPositionMs) => _enqueue(() async {
+        if (!await _ensureSourceReadyLocked()) return;
+        final timeline = _timeline;
+        if (timeline == null) return;
+        _smartRewind.markExplicitSeek();
+        await _seekToTargetLocked(timeline.fromGlobalMs(globalPositionMs));
+      });
 
   Future<void> jumpToChapter(
     int chapterIndex, {
     int positionInChapterMs = 0,
     bool autoPlay = true,
+  }) =>
+      _enqueue(() => _jumpToChapterLocked(
+            chapterIndex,
+            positionInChapterMs: positionInChapterMs,
+            autoPlay: autoPlay,
+          ));
+
+  Future<void> _jumpToChapterLocked(
+    int chapterIndex, {
+    int positionInChapterMs = 0,
+    bool autoPlay = true,
   }) async {
-    if (!await _ensurePlayerPrepared()) return;
+    if (!await _ensureSourceReadyLocked()) return;
     final timeline = _timeline;
     if (timeline == null || timeline.chapters.isEmpty) return;
-    final idx = chapterIndex.clamp(0, timeline.chapters.length - 1);
-    final global = timeline.toGlobalMs(idx, positionInChapterMs);
-    await _seekToTarget(timeline.fromGlobalMs(global));
+    _smartRewind.markExplicitSeek();
+    await _seekToTargetLocked(
+      timeline.fromChapter(chapterIndex, positionInChapterMs),
+    );
     if (autoPlay && !_player.playing) {
-      await play();
+      await _startPlayingLocked();
     }
   }
 
-  Future<void> jumpToPreviousChapter() async {
-    final snap = _snapshot;
-    if (snap.positionInChapterMs > 3000) {
-      await jumpToChapter(snap.currentChapterIndex, autoPlay: _player.playing);
-    } else if (snap.currentChapterIndex > 0) {
-      await jumpToChapter(snap.currentChapterIndex - 1, autoPlay: _player.playing);
-    } else {
-      await jumpToChapter(0, autoPlay: _player.playing);
-    }
-  }
+  Future<void> jumpToPreviousChapter() => _enqueue(() async {
+        final snap = _snapshot;
+        final targetIdx = snap.positionInChapterMs > 3000
+            ? snap.currentChapterIndex
+            : (snap.currentChapterIndex > 0 ? snap.currentChapterIndex - 1 : 0);
+        await _jumpToChapterLocked(targetIdx, autoPlay: _player.playing);
+      });
 
-  Future<void> jumpToNextChapter() async {
-    final snap = _snapshot;
-    final count = _timeline?.chapters.length ?? 0;
-    if (snap.currentChapterIndex + 1 < count) {
-      await jumpToChapter(snap.currentChapterIndex + 1, autoPlay: _player.playing);
-    }
-  }
+  Future<void> jumpToNextChapter() => _enqueue(() async {
+        final snap = _snapshot;
+        final count = _timeline?.chapters.length ?? 0;
+        if (snap.currentChapterIndex + 1 < count) {
+          await _jumpToChapterLocked(
+            snap.currentChapterIndex + 1,
+            autoPlay: _player.playing,
+          );
+        }
+      });
 
-  Future<void> _seekToTarget(TimelineTarget target) async {
+  Future<void> _seekToTargetLocked(
+    TimelineTarget target, {
+    bool updateSleepTimer = true,
+  }) async {
     final timeline = _timeline;
-    if (timeline == null) return;
+    if (timeline == null || _disposed) return;
+
+    _lastChapterIdx = target.chapterIndex;
+    if (updateSleepTimer) {
+      _sleepTimer.onManualNavigation(
+        bookId: _currentBook?.book.id,
+        chapterIndex: target.chapterIndex,
+      );
+    }
 
     if (timeline.isSingleFile) {
       await _player.seek(Duration(milliseconds: target.fileSeekPositionMs));
@@ -410,17 +660,14 @@ class VellumAudioHandler extends BaseAudioHandler {
         index: target.chapterIndex,
       );
     }
-    _lastChapterIdx = target.chapterIndex;
-    _updateMediaItemForChapter(target.chapterIndex);
-    await persistCurrentSpot(
-      force: true,
-      explicitTarget: target,
-    );
-    _emitSnapshot(explicitTarget: target);
-    _publishAudioServiceState();
+    if (_disposed) return;
+
+    _syncOutputs(explicitTarget: target, clearError: true);
+    await _persistCurrentSpotLocked(force: true, explicitTarget: target);
   }
 
   void _onPositionTick(Duration filePos) {
+    if (!_sourceReady || _disposed) return;
     final timeline = _timeline;
     if (timeline == null) return;
 
@@ -430,16 +677,23 @@ class VellumAudioHandler extends BaseAudioHandler {
       fileMs,
     );
 
-    if (chIdx != _lastChapterIdx) {
-      _lastChapterIdx = chIdx;
-      _updateMediaItemForChapter(chIdx);
-    }
+    _handleActiveChapterTransition(chIdx);
 
     final chapter = timeline.chapters[chIdx];
     final posInChapter = timeline.isSingleFile
         ? (fileMs - chapter.startOffsetMs).clamp(0, 1 << 30)
         : fileMs.clamp(0, 1 << 30);
     final globalMs = timeline.toGlobalMs(chIdx, posInChapter);
+
+    final playing = _player.playing;
+    if (_snapshot.book?.book.id == _currentBook?.book.id &&
+        _snapshot.currentChapterIndex == chIdx &&
+        _snapshot.positionInChapterMs == posInChapter &&
+        _snapshot.globalPositionMs == globalMs &&
+        _snapshot.isPlaying == playing &&
+        !_snapshot.isLoading) {
+      return;
+    }
 
     _setSnapshot(
       ActivePlaybackSnapshot(
@@ -448,118 +702,169 @@ class VellumAudioHandler extends BaseAudioHandler {
         currentChapterIndex: chIdx,
         positionInChapterMs: posInChapter,
         globalPositionMs: globalMs,
-        isPlaying: _player.playing,
+        isPlaying: playing,
         isLoading: false,
       ),
     );
 
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (_player.playing && now - _lastPersistedAtMs >= 4000) {
-      persistCurrentSpot();
+    if (playing && now - _lastPersistedAtMs >= _persistIntervalMs) {
+      unawaited(
+        _enqueue(() => _persistCurrentSpotLocked())
+            .catchError((Object _, StackTrace _) {}),
+      );
     }
   }
 
   void _handleChapterIndexChanged(int? idx) {
+    if (!_sourceReady || _disposed) return;
     final timeline = _timeline;
     if (timeline == null || idx == null || timeline.isSingleFile) return;
     final clamped = idx.clamp(0, timeline.chapters.length - 1);
-    if (clamped != _lastChapterIdx) {
-      _lastChapterIdx = clamped;
-      _updateMediaItemForChapter(clamped);
-      persistCurrentSpot(force: true);
+    if (_handleActiveChapterTransition(clamped)) {
+      unawaited(
+        _enqueue(() => _persistCurrentSpotLocked(force: true))
+            .catchError((Object _, StackTrace _) {}),
+      );
     }
   }
 
-  Future<void> _maybeSyncMeasuredDuration(Duration? dur) async {
+  bool _handleActiveChapterTransition(int newIdx) {
+    if (newIdx == _lastChapterIdx) return false;
+    final previousIdx = _lastChapterIdx;
+    _lastChapterIdx = newIdx;
+    _syncOutputs(publishSnapshot: false, mediaChapterIndex: newIdx);
+    if (newIdx > previousIdx) {
+      _sleepTimer.onNaturalChapterAdvance(
+        bookId: _currentBook?.book.id,
+        newChapterIndex: newIdx,
+      );
+    }
+    return true;
+  }
+
+  Future<void> _maybeSyncMeasuredDurationLocked(int durationMs) async {
+    if (!_sourceReady || _disposed) return;
     final book = _currentBook;
     final timeline = _timeline;
-    if (book == null || timeline == null || dur == null || dur.inMilliseconds <= 0) {
-      return;
-    }
+    if (book == null || timeline == null || timeline.isSingleFile) return;
 
     final idx = (_player.currentIndex ?? _lastChapterIdx)
         .clamp(0, timeline.chapters.length - 1);
     final chapter = timeline.chapters[idx];
-    if (!timeline.isSingleFile && chapter.durationMs <= 0) {
-      await _db.updateChapterDuration(
-        book.book.id,
-        chapter.id,
-        dur.inMilliseconds,
-      );
-      final refreshed = await _db.getBookWithDetails(book.book.id);
-      if (refreshed != null) {
-        _currentBook = refreshed;
-        _timeline = BookTimeline(refreshed.chapters);
-        _emitSnapshot();
-      }
+    if (chapter.durationMs <= 0) {
+      await _db.updateChapterDuration(book.book.id, chapter.id, durationMs);
     }
   }
 
-  Future<void> _handleBookCompleted() async {
-    await persistCurrentSpot(force: true, markFinished: true);
+  Future<void> _handleBookCompletedLocked() async {
+    _sleepTimer.onBookCompleted();
+    await _persistCurrentSpotLocked(force: true, markFinished: true);
   }
 
   Future<void> persistCurrentSpot({
     bool force = false,
     TimelineTarget? explicitTarget,
     bool markFinished = false,
+  }) =>
+      _enqueue(
+        () => _persistCurrentSpotLocked(
+          force: force,
+          explicitTarget: explicitTarget,
+          markFinished: markFinished,
+        ),
+      );
+
+  Future<void> _persistCurrentSpotLocked({
+    bool force = false,
+    TimelineTarget? explicitTarget,
+    bool markFinished = false,
   }) async {
-    if (!_playerPrepared && explicitTarget == null) return;
+    if (_disposed || (!_sourceReady && explicitTarget == null)) return;
     final book = _currentBook;
     final timeline = _timeline;
     if (book == null || timeline == null || timeline.chapters.isEmpty) return;
 
+    final bookId = book.book.id;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (!force && now - _lastPersistedAtMs < 3500) return;
+    if (!force && now - _lastPersistedAtMs < _persistIntervalMs) return;
     _lastPersistedAtMs = now;
 
     final snap = _snapshot;
     final chIdx = explicitTarget?.chapterIndex ??
         snap.currentChapterIndex.clamp(0, timeline.chapters.length - 1);
     final ch = explicitTarget?.chapter ?? timeline.chapters[chIdx];
-    final posInCh = explicitTarget?.positionInChapterMs ?? snap.positionInChapterMs;
+    final posInCh =
+        explicitTarget?.positionInChapterMs ?? snap.positionInChapterMs;
     final globalMs = explicitTarget?.globalPositionMs ?? snap.globalPositionMs;
+    final allChaptersMeasured =
+        timeline.chapters.every((c) => c.durationMs > 0);
 
     final record = PlaybackStateRecord(
-      bookId: book.book.id,
+      bookId: bookId,
       currentChapterId: ch.id,
       positionInChapterMs: posInCh,
       globalPositionMs: globalMs,
       lastPlayedAtMs: now,
       isFinished: markFinished ||
-          (timeline.totalDurationMs > 0 &&
+          (allChaptersMeasured &&
+              timeline.totalDurationMs > 0 &&
               globalMs >= timeline.totalDurationMs - 1500),
     );
     await _db.savePlaybackState(record);
+    final latest = _currentBook;
+    if (_disposed || latest == null || latest.book.id != bookId) return;
     _currentBook = BookWithDetails(
-      book: book.book,
-      chapters: book.chapters,
+      book: latest.book,
+      chapters: latest.chapters,
       playbackState: record,
-      bookmarks: book.bookmarks,
+      bookmarks: latest.bookmarks,
     );
   }
 
-  void _emitSnapshot({
+  /// Derives UI snapshot, platform `mediaItem`, and `playbackState` from the
+  /// handler's current book, timeline, player, and settings in one place.
+  void _syncOutputs({
     bool? isLoading,
     TimelineTarget? explicitTarget,
+    bool clearError = false,
+    bool publishSnapshot = true,
+    bool publishMediaItem = true,
+    int? mediaChapterIndex,
   }) {
-    final snap = _snapshot;
-    _setSnapshot(
-      ActivePlaybackSnapshot(
-        book: _currentBook,
-        timeline: _timeline,
-        currentChapterIndex:
-            explicitTarget?.chapterIndex ?? snap.currentChapterIndex,
-        positionInChapterMs:
-            explicitTarget?.positionInChapterMs ?? snap.positionInChapterMs,
-        globalPositionMs: explicitTarget?.globalPositionMs ?? snap.globalPositionMs,
-        isPlaying: _player.playing,
-        isLoading: isLoading ?? snap.isLoading,
-      ),
-    );
+    if (publishSnapshot) {
+      final snap = _snapshot;
+      _setSnapshot(
+        ActivePlaybackSnapshot(
+          book: _currentBook,
+          timeline: _timeline,
+          currentChapterIndex:
+              explicitTarget?.chapterIndex ?? snap.currentChapterIndex,
+          positionInChapterMs:
+              explicitTarget?.positionInChapterMs ?? snap.positionInChapterMs,
+          globalPositionMs:
+              explicitTarget?.globalPositionMs ?? snap.globalPositionMs,
+          isPlaying: _player.playing,
+          isLoading: isLoading ?? snap.isLoading,
+          errorMessage: clearError ? null : snap.errorMessage,
+        ),
+      );
+    }
+    if (publishMediaItem) {
+      final book = _currentBook;
+      if (book != null && book.chapters.isNotEmpty) {
+        final idx = (mediaChapterIndex ??
+                explicitTarget?.chapterIndex ??
+                _snapshot.currentChapterIndex)
+            .clamp(0, book.chapters.length - 1);
+        mediaItem.add(_mediaItemForChapter(book.book, book.chapters[idx]));
+      }
+    }
+    _publishAudioServiceState();
   }
 
   MediaItem _mediaItemForChapter(Book book, Chapter ch) {
+    final cover = book.coverPath?.trim();
     return MediaItem(
       id: ch.id,
       album: book.displayTitle,
@@ -570,30 +875,29 @@ class VellumAudioHandler extends BaseAudioHandler {
       ),
       artist: book.creditLine,
       duration: ch.durationMs > 0 ? Duration(milliseconds: ch.durationMs) : null,
-      artUri: book.coverPath != null ? Uri.file(book.coverPath!) : null,
+      artUri: (cover != null && cover.isNotEmpty) ? Uri.file(cover) : null,
     );
-  }
-
-  void _updateMediaItemForChapter(int chapterIndex) {
-    final book = _currentBook;
-    if (book == null || book.chapters.isEmpty) return;
-    final idx = chapterIndex.clamp(0, book.chapters.length - 1);
-    mediaItem.add(_mediaItemForChapter(book.book, book.chapters[idx]));
   }
 
   void _publishAudioServiceState() {
     final snap = _snapshot;
     final ch = snap.currentChapter;
-    final posMs = (_timeline?.isSingleFile ?? false)
-        ? snap.globalPositionMs
-        : snap.positionInChapterMs;
+    final posMs = snap.positionInChapterMs;
 
     playbackState.add(
       PlaybackState(
         controls: [
-          MediaControl.rewind,
+          MediaControl(
+            androidIcon: 'drawable/ic_media_replay',
+            label: 'Back ${_settings.skipBackSeconds}s',
+            action: MediaAction.rewind,
+          ),
           if (_player.playing) MediaControl.pause else MediaControl.play,
-          MediaControl.fastForward,
+          MediaControl(
+            androidIcon: 'drawable/ic_media_forward_arrow',
+            label: 'Forward ${_settings.skipForwardSeconds}s',
+            action: MediaAction.fastForward,
+          ),
         ],
         systemActions: const {
           MediaAction.seek,
@@ -612,21 +916,26 @@ class VellumAudioHandler extends BaseAudioHandler {
         },
         playing: _player.playing,
         updatePosition: Duration(milliseconds: posMs),
-        bufferedPosition: ch != null
-            ? _player.bufferedPosition
-            : Duration.zero,
+        bufferedPosition:
+            ch != null ? _player.bufferedPosition : Duration.zero,
         speed: 1.0,
       ),
     );
   }
 
   Future<void> disposeHandler() async {
-    await persistCurrentSpot(force: true);
+    if (_disposed) return;
+    await _commandQueue.catchError((Object _, StackTrace _) {});
+    await _persistCurrentSpotLocked(force: true);
+    _disposed = true;
+    await _settingsSub?.cancel();
+    await _booksSub?.cancel();
     await _posSub?.cancel();
     await _stateSub?.cancel();
     await _idxSub?.cancel();
     await _durSub?.cancel();
     await _player.dispose();
+    await _sleepTimerController?.dispose();
     await _snapshotController.close();
   }
 }

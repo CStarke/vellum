@@ -5,6 +5,15 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/audiobook.dart';
 import '../theme/vellum_theme.dart';
 
+/// Returns the uppercase first Unicode character of [book.displayTitle],
+/// falling back to `'V'` when empty.
+String bookInitialLetter(Book book) {
+  final trimmed = book.displayTitle.trim();
+  return trimmed.isNotEmpty
+      ? String.fromCharCode(trimmed.runes.first).toUpperCase()
+      : 'V';
+}
+
 class BookCover extends StatelessWidget {
   const BookCover({
     super.key,
@@ -19,9 +28,10 @@ class BookCover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final rawPath = book.coverPath?.trim();
     final coverFile =
-        book.coverPath != null ? File(book.coverPath!) : null;
-    final hasFile = coverFile != null && coverFile.existsSync();
+        (rawPath != null && rawPath.isNotEmpty) ? File(rawPath) : null;
+    final decodeWidth = showShadow ? 800 : 512;
 
     return Container(
       decoration: BoxDecoration(
@@ -40,10 +50,11 @@ class BookCover extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: AspectRatio(
         aspectRatio: 1,
-        child: hasFile
+        child: coverFile != null
             ? Image.file(
                 coverFile,
                 fit: BoxFit.cover,
+                cacheWidth: decodeWidth,
                 errorBuilder: (_, _, _) => _TypographicCover(book: book),
               )
             : _TypographicCover(book: book),
@@ -62,10 +73,10 @@ class _TypographicCover extends StatelessWidget {
     final accent = Theme.of(context).colorScheme.primary;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final isCompact = constraints.maxWidth < 72;
-        final initial = book.displayTitle.trim().isNotEmpty
-            ? book.displayTitle.trim()[0].toUpperCase()
-            : 'V';
+        final shortestSide = constraints.biggest.shortestSide;
+        final isCompact =
+            constraints.maxWidth < 120 || constraints.maxHeight < 120;
+        final initial = bookInitialLetter(book);
         return Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
@@ -83,7 +94,7 @@ class _TypographicCover extends StatelessWidget {
                   child: Text(
                     initial,
                     style: vellumSerifStyle.copyWith(
-                      fontSize: constraints.maxWidth * 0.42,
+                      fontSize: (shortestSide * 0.42).clamp(10.0, 48.0),
                       fontWeight: FontWeight.w600,
                       color: accent,
                     ),
@@ -100,25 +111,35 @@ class _TypographicCover extends StatelessWidget {
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
-                    const Spacer(),
-                    Text(
-                      book.displayTitle,
-                      maxLines: 4,
-                      overflow: TextOverflow.ellipsis,
-                      style: vellumSerifStyle.copyWith(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        height: 1.2,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      book.creditLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: VellumPalette.textSecondary,
-                        fontSize: 11,
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              book.displayTitle,
+                              maxLines: 4,
+                              overflow: TextOverflow.ellipsis,
+                              style: vellumSerifStyle.copyWith(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                height: 1.2,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            book.creditLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: VellumPalette.textSecondary,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],

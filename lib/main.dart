@@ -1,5 +1,8 @@
-import 'package:material_ui/material_ui.dart';
+import 'dart:async';
+import 'dart:ui' show AppExitResponse;
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'core/db/vellum_database.dart';
 import 'features/player/vellum_audio_handler.dart';
@@ -12,7 +15,12 @@ Future<void> main() async {
 
   final db = await VellumDatabase.open();
   final coverCacheDir = await resolveCoverCacheDir();
-  final audioHandler = await VellumAudioHandler.create(db);
+  final initialSettings = await db.getSettings();
+  final audioHandler = await VellumAudioHandler.create(
+    db,
+    onEnsureReadPermission: (path) =>
+        ensureAndroidStorageReadPermission(probePath: path),
+  );
 
   runApp(
     ProviderScope(
@@ -20,16 +28,15 @@ Future<void> main() async {
         vellumDatabaseProvider.overrideWithValue(db),
         coverCacheDirProvider.overrideWithValue(coverCacheDir),
         audioHandlerProvider.overrideWithValue(audioHandler),
+        initialSettingsProvider.overrideWithValue(initialSettings),
       ],
-      child: VellumApp(audioHandler: audioHandler),
+      child: const VellumApp(),
     ),
   );
 }
 
 class VellumApp extends ConsumerStatefulWidget {
-  const VellumApp({super.key, required this.audioHandler});
-
-  final VellumAudioHandler audioHandler;
+  const VellumApp({super.key});
 
   @override
   ConsumerState<VellumApp> createState() => _VellumAppState();
@@ -41,10 +48,17 @@ class _VellumAppState extends ConsumerState<VellumApp> {
   @override
   void initState() {
     super.initState();
+    final audioHandler = ref.read(audioHandlerProvider);
+    final db = ref.read(vellumDatabaseProvider);
     _lifecycleListener = AppLifecycleListener(
-      onPause: () => widget.audioHandler.persistCurrentSpot(force: true),
-      onHide: () => widget.audioHandler.persistCurrentSpot(force: true),
-      onDetach: () => widget.audioHandler.persistCurrentSpot(force: true),
+      onPause: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
+      onHide: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
+      onDetach: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
+      onExitRequested: () async {
+        await audioHandler.disposeHandler();
+        await db.close();
+        return AppExitResponse.exit;
+      },
     );
   }
 
@@ -56,8 +70,9 @@ class _VellumAppState extends ConsumerState<VellumApp> {
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(settingsProvider).value;
-    final accentPreset = settings?.accentPreset ?? 'amber';
+    final accentPreset = ref.watch(
+      settingsProvider.select((s) => s.value?.accentPreset ?? 'amber'),
+    );
 
     return MaterialApp(
       title: 'Vellum',

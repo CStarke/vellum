@@ -15,8 +15,9 @@ String formatDuration(int milliseconds) {
 
 String formatHumanRemaining(int milliseconds) {
   final safeMs = milliseconds < 0 ? 0 : milliseconds;
+  if (safeMs == 0) return 'Done';
+  if (safeMs < 60000) return '< 1m left';
   final totalMinutes = (safeMs / 60000).ceil();
-  if (totalMinutes <= 0) return 'Done';
   final hours = totalMinutes ~/ 60;
   final minutes = totalMinutes % 60;
   if (hours > 0 && minutes > 0) {
@@ -50,20 +51,23 @@ String formatTimestampDate(int epochMs) {
   return '${months[dt.month - 1]} ${dt.day}, ${dt.year} • $hour12:$min $amPm';
 }
 
+final RegExp _naturalTokenRe = RegExp(r'(\d+|\D+)');
+
+bool _isAsciiDigit(int codeUnit) => codeUnit >= 0x30 && codeUnit <= 0x39;
+
 /// Natural human sort comparison so "Chapter 2" precedes "Chapter 10".
 int naturalCompare(String a, String b) {
-  final tokenRe = RegExp(r'(\d+|\D+)');
-  final aParts = tokenRe.allMatches(a.toLowerCase()).map((m) => m.group(0)!).toList();
-  final bParts = tokenRe.allMatches(b.toLowerCase()).map((m) => m.group(0)!).toList();
+  final aMatches = _naturalTokenRe.allMatches(a.toLowerCase()).iterator;
+  final bMatches = _naturalTokenRe.allMatches(b.toLowerCase()).iterator;
 
-  final minLen = aParts.length < bParts.length ? aParts.length : bParts.length;
-  for (var i = 0; i < minLen; i++) {
-    final ap = aParts[i];
-    final bp = bParts[i];
-    final an = int.tryParse(ap);
-    final bn = int.tryParse(bp);
-    if (an != null && bn != null) {
-      final numCmp = an.compareTo(bn);
+  while (aMatches.moveNext()) {
+    if (!bMatches.moveNext()) return 1;
+    final ap = aMatches.current.group(0)!;
+    final bp = bMatches.current.group(0)!;
+    if (_isAsciiDigit(ap.codeUnitAt(0)) && _isAsciiDigit(bp.codeUnitAt(0))) {
+      final numCmp = (ap.length <= 18 && bp.length <= 18)
+          ? int.parse(ap).compareTo(int.parse(bp))
+          : BigInt.parse(ap).compareTo(BigInt.parse(bp));
       if (numCmp != 0) return numCmp;
       final lenCmp = ap.length.compareTo(bp.length);
       if (lenCmp != 0) return lenCmp;
@@ -72,5 +76,5 @@ int naturalCompare(String a, String b) {
       if (strCmp != 0) return strCmp;
     }
   }
-  return aParts.length.compareTo(bParts.length);
+  return bMatches.moveNext() ? -1 : 0;
 }

@@ -5,24 +5,41 @@ import 'dart:typed_data';
 import 'parser_utils.dart';
 
 class VorbisFlacParser {
+  static final RegExp _chapStartRe = RegExp(r'^CHAPTER(\d+)$');
+  static final RegExp _chapNameRe = RegExp(r'^CHAPTER(\d+)NAME$');
+  static final RegExp _chapTimeRe =
+      RegExp(r'^(\d+):(\d{2}):(\d{2})(?:[.,](\d{1,3}))?$');
+
   static Future<ExtractedAudioMetadata> parseFlac(String filePath) async {
     final raf = await File(filePath).open();
     try {
       final fileLen = await raf.length();
-      final magic = await readFileSlice(raf, 0, 4);
+      var pos = 0;
+      final lead = await readFileSlice(raf, 0, 10, fileLength: fileLen);
+      if (lead.length >= 10 &&
+          lead[0] == 0x49 &&
+          lead[1] == 0x44 &&
+          lead[2] == 0x33) {
+        // Optional prepended ID3v2 header before fLaC stream.
+        final hasFooter = (lead[5] & 0x10) != 0;
+        pos = 10 + decodeSynchsafe32(lead, 6) + (hasFooter ? 10 : 0);
+      }
+
+      final magic = await readFileSlice(raf, pos, 4, fileLength: fileLen);
       if (magic.length < 4 ||
           latin1.decode(magic, allowInvalid: true) != 'fLaC') {
         return const ExtractedAudioMetadata();
       }
 
-      var pos = 4;
+      pos += 4;
       var durationMs = 0;
       final tags = <String, String>{};
       Uint8List? coverBytes;
       String? coverExt;
+      var coverIsFront = false;
 
       while (pos + 4 <= fileLen) {
-        final blockHdr = await readFileSlice(raf, pos, 4);
+        final blockHdr = await readFileSlice(raf, pos, 4, fileLength: fileLen);
         if (blockHdr.length < 4) break;
         final isLast = (blockHdr[0] & 0x80) != 0;
         final blockType = blockHdr[0] & 0x7F;
@@ -33,7 +50,7 @@ class VorbisFlacParser {
 
         if (blockType == 0 && blockLen >= 18) {
           // STREAMINFO
-          final si = await readFileSlice(raf, pos, 18);
+          final si = await readFileSlice(raf, pos, 18, fileLength: fileLen);
           final sampleRate =
               (si[10] << 12) | (si[11] << 4) | ((si[12] & 0xF0) >> 4);
           final totalSamples = ((si[13] & 0x0F) << 32) |
@@ -49,18 +66,21 @@ class VorbisFlacParser {
             raf,
             pos,
             blockLen.clamp(0, 4 * 1024 * 1024),
+            fileLength: fileLen,
           );
           _parseVorbisCommentBlock(vc, tags);
-        } else if (blockType == 6 && coverBytes == null) {
+        } else if (blockType == 6 && !coverIsFront) {
           final pic = await readFileSlice(
             raf,
             pos,
             blockLen.clamp(0, 16 * 1024 * 1024),
+            fileLength: fileLen,
           );
           final parsed = _parseFlacPictureBlock(pic);
-          if (parsed != null) {
+          if (parsed != null && (coverBytes == null || parsed.$3 == 3)) {
             coverBytes = parsed.$1;
             coverExt = parsed.$2;
+            coverIsFront = parsed.$3 == 3;
           }
         }
 
@@ -83,24 +103,22 @@ class VorbisFlacParser {
     final raf = await File(filePath).open();
     try {
       final fileLen = await raf.length();
-      final headBytes = await readFileSlice(
-        raf,
-        0,
-        fileLen.clamp(0, 512 * 1024),
-      );
-      var packets = _extractOggPackets(headBytes, maxPackets: 4);
-      if (packets.length < 2 && fileLen > 512 * 1024) {
-        final largerHead = await readFileSlice(
+      var packets = <Uint8List>[];
+      for (final cap in const [512 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024]) {
+        final slice = await readFileSlice(
           raf,
           0,
-          fileLen.clamp(0, 4 * 1024 * 1024),
+          fileLen.clamp(0, cap),
+          fileLength: fileLen,
         );
-        packets = _extractOggPackets(largerHead, maxPackets: 4);
+        packets = _extractOggPackets(slice, maxPackets: 4);
+        if (packets.length >= 2 || fileLen <= cap) break;
       }
       if (packets.isEmpty) return const ExtractedAudioMetadata();
 
       var sampleRate = 48000;
       var durationSampleBase = 48000;
+      var opusPreSkip = 0;
       final tags = <String, String>{};
       Uint8List? coverBytes;
       String? coverExt;
@@ -108,7 +126,9 @@ class VorbisFlacParser {
       final first = packets.first;
       if (first.length >= 28 &&
           first[0] == 0x01 &&
-          latin1.decode(first.sublist(1, 7), allowInvalid: true) == 'vorbis') {
+          latin1.decode(Uint8List.sublistView(first, 1, 7),
+                  allowInvalid: true) ==
+              'vorbis') {
         // Vorbis identification header
         final c = ByteCursor(first, 12);
         sampleRate = c.readUint32LE();
@@ -117,7 +137,8 @@ class VorbisFlacParser {
           final commentPkt = packets[1];
           if (commentPkt.length > 7 &&
               commentPkt[0] == 0x03 &&
-              latin1.decode(commentPkt.sublist(1, 7), allowInvalid: true) ==
+              latin1.decode(Uint8List.sublistView(commentPkt, 1, 7),
+                      allowInvalid: true) ==
                   'vorbis') {
             _parseVorbisCommentBlock(
               Uint8List.sublistView(commentPkt, 7),
@@ -126,12 +147,16 @@ class VorbisFlacParser {
           }
         }
       } else if (first.length >= 19 &&
-          latin1.decode(first.sublist(0, 8), allowInvalid: true) == 'OpusHead') {
+          latin1.decode(Uint8List.sublistView(first, 0, 8),
+                  allowInvalid: true) ==
+              'OpusHead') {
         durationSampleBase = 48000;
+        opusPreSkip = first[10] | (first[11] << 8);
         if (packets.length >= 2) {
           final opusTags = packets[1];
           if (opusTags.length > 8 &&
-              latin1.decode(opusTags.sublist(0, 8), allowInvalid: true) ==
+              latin1.decode(Uint8List.sublistView(opusTags, 0, 8),
+                      allowInvalid: true) ==
                   'OpusTags') {
             _parseVorbisCommentBlock(
               Uint8List.sublistView(opusTags, 8),
@@ -154,10 +179,17 @@ class VorbisFlacParser {
 
       // Read last 64KB for last OggS granule position.
       final tailStart = (fileLen - 65536).clamp(0, fileLen);
-      final tailBytes = await readFileSlice(raf, tailStart, fileLen - tailStart);
+      final tailBytes = await readFileSlice(
+        raf,
+        tailStart,
+        fileLen - tailStart,
+        fileLength: fileLen,
+      );
       final lastGranule = _findLastOggGranule(tailBytes);
-      final durationMs = lastGranule > 0 && durationSampleBase > 0
-          ? ((lastGranule * 1000) / durationSampleBase).round()
+      final effectiveSamples =
+          (lastGranule - opusPreSkip).clamp(0, lastGranule);
+      final durationMs = effectiveSamples > 0 && durationSampleBase > 0
+          ? ((effectiveSamples * 1000) / durationSampleBase).round()
           : 0;
 
       return _buildFromTags(
@@ -193,10 +225,10 @@ class VorbisFlacParser {
     }
   }
 
-  static (Uint8List, String)? _parseFlacPictureBlock(Uint8List block) {
+  static (Uint8List, String, int)? _parseFlacPictureBlock(Uint8List block) {
     final c = ByteCursor(block);
     if (c.remaining < 32) return null;
-    c.readUint32BE(); // picture type
+    final picType = c.readUint32BE();
     final mimeLen = c.readUint32BE();
     if (mimeLen < 0 || mimeLen > c.remaining) return null;
     final mime = c.readAscii(mimeLen);
@@ -208,8 +240,8 @@ class VorbisFlacParser {
     final dataLen = c.readUint32BE();
     if (dataLen <= 0 || dataLen > c.remaining) return null;
     final bytes = Uint8List.fromList(c.readBytes(dataLen));
-    final ext = imageExtensionFromMimeOrBytes(mime, bytes) ?? 'jpg';
-    return (bytes, ext);
+    final ext = imageExtensionFromMimeOrBytes(mime, bytes);
+    return (bytes, ext, picType);
   }
 
   static List<Uint8List> _extractOggPackets(
@@ -230,7 +262,8 @@ class VorbisFlacParser {
       }
       final numSegments = bytes[pos + 26];
       if (pos + 27 + numSegments > bytes.length) break;
-      final segTable = bytes.sublist(pos + 27, pos + 27 + numSegments);
+      final segTable =
+          Uint8List.sublistView(bytes, pos + 27, pos + 27 + numSegments);
       var dataPos = pos + 27 + numSegments;
 
       for (final segLen in segTable) {
@@ -272,64 +305,69 @@ class VorbisFlacParser {
     String? coverExt,
   }) {
     // Parse Vorbis chapter comments: CHAPTER001=00:00:00.000, CHAPTER001NAME=...
-    final chapterStarts = <String, int>{};
-    final chapterNames = <String, String>{};
-    final chapStartRe = RegExp(r'^CHAPTER(\d+)$');
-    final chapNameRe = RegExp(r'^CHAPTER(\d+)NAME$');
+    final chapterStarts = <int, int>{};
+    final chapterNames = <int, String>{};
+
+    String? albumArtist = tags['ALBUMARTIST'] ?? tags['ALBUM ARTIST'];
+    String? narrator;
+    String? seriesName;
+    String? seriesIndex;
 
     for (final entry in tags.entries) {
-      final mStart = chapStartRe.firstMatch(entry.key);
+      final mStart = _chapStartRe.firstMatch(entry.key);
       if (mStart != null) {
+        final key = int.tryParse(mStart.group(1)!);
         final ms = _parseChapterTimeMs(entry.value);
-        if (ms != null) chapterStarts[mStart.group(1)!] = ms;
+        if (key != null && ms != null) chapterStarts[key] = ms;
+        continue;
       }
-      final mName = chapNameRe.firstMatch(entry.key);
+      final mName = _chapNameRe.firstMatch(entry.key);
       if (mName != null) {
-        chapterNames[mName.group(1)!] = entry.value;
+        final key = int.tryParse(mName.group(1)!);
+        if (key != null) chapterNames[key] = entry.value;
+        continue;
       }
-    }
-
-    final sortedKeys = chapterStarts.keys.toList()
-      ..sort((a, b) => (int.tryParse(a) ?? 0).compareTo(int.tryParse(b) ?? 0));
-
-    final chapters = <ExtractedChapter>[];
-    for (var i = 0; i < sortedKeys.length; i++) {
-      final key = sortedKeys[i];
-      final startMs = chapterStarts[key]!;
-      final nextStart = i + 1 < sortedKeys.length
-          ? chapterStarts[sortedKeys[i + 1]]!
-          : durationMs;
-      final dur = (nextStart - startMs).clamp(0, 1 << 30);
-      chapters.add(
-        ExtractedChapter(
-          title: chapterNames[key]?.isNotEmpty == true
-              ? chapterNames[key]!
-              : 'Chapter ${i + 1}',
-          startOffsetMs: startMs,
-          durationMs: dur,
-        ),
+      applyCustomTag(
+        entry.key,
+        entry.value,
+        onNarrator: (v) => narrator ??= v,
+        onAuthor: (v) => albumArtist ??= v,
+        onSeriesName: (v) => seriesName ??= v,
+        onSeriesIndex: (v) => seriesIndex ??= v,
       );
     }
+
+    final sortedKeys = chapterStarts.keys.toList()..sort();
+    final rawChapters = <(int startMs, String title)>[
+      for (var i = 0; i < sortedKeys.length; i++)
+        (
+          chapterStarts[sortedKeys[i]]!,
+          chapterNames[sortedKeys[i]]?.isNotEmpty == true
+              ? chapterNames[sortedKeys[i]]!
+              : 'Chapter ${i + 1}',
+        ),
+    ];
 
     return ExtractedAudioMetadata(
       title: tags['TITLE'],
       album: tags['ALBUM'],
       artist: tags['ARTIST'],
-      albumArtist: tags['ALBUMARTIST'] ?? tags['ALBUM ARTIST'] ?? tags['AUTHOR'],
+      albumArtist: albumArtist,
       composer: tags['COMPOSER'],
-      narrator: tags['NARRATOR'] ?? tags['READER'] ?? tags['READ BY'],
+      narrator: narrator,
+      seriesName: seriesName,
+      seriesIndex: seriesIndex,
       trackNumber: parseLeadingNumber(tags['TRACKNUMBER']),
       discNumber: parseLeadingNumber(tags['DISCNUMBER']),
       durationMs: durationMs,
       coverBytes: coverBytes,
       coverExtension: coverExt,
-      chapters: chapters,
+      chapters: finalizeChapterDurations(rawChapters, durationMs),
     );
   }
 
   static int? _parseChapterTimeMs(String raw) {
-    final m = RegExp(r'^(\d+):(\d{2}):(\d{2})(?:[.,](\d{1,3}))?$')
-        .firstMatch(raw.trim());
+    final m = _chapTimeRe.firstMatch(raw.trim());
     if (m == null) return null;
     final h = int.parse(m.group(1)!);
     final min = int.parse(m.group(2)!);

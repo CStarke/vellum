@@ -1,17 +1,16 @@
 import 'dart:math' as math;
 
 enum AudiobookFormat {
-  multiFile('multi_file', 'Multi-file Chapters'),
-  m4b('m4b', 'M4B / MP4 Chapters'),
-  id3Chap('id3_chap', 'MP3 Chapter Tags'),
-  vorbisChap('vorbis_chap', 'Ogg / FLAC Chapters'),
-  cueSheet('cue_sheet', 'CUE Sheet'),
-  singleFile('single_file', 'Single Audio File');
+  multiFile('multi_file'),
+  m4b('m4b'),
+  id3Chap('id3_chap'),
+  vorbisChap('vorbis_chap'),
+  cueSheet('cue_sheet'),
+  singleFile('single_file');
 
-  const AudiobookFormat(this.dbValue, this.label);
+  const AudiobookFormat(this.dbValue);
 
   final String dbValue;
-  final String label;
 
   static AudiobookFormat fromDb(String value) {
     return AudiobookFormat.values.firstWhere(
@@ -99,35 +98,6 @@ class Book {
     return parts.isEmpty ? 'Unknown Author' : parts.join(' • ');
   }
 
-  Book copyWith({
-    String? displayTitle,
-    String? author,
-    String? narrator,
-    String? seriesName,
-    String? seriesIndex,
-    String? coverPath,
-    int? totalDurationMs,
-    bool? hasCustomMetadata,
-  }) {
-    return Book(
-      id: id,
-      rootId: rootId,
-      rawAlbum: rawAlbum,
-      displayTitle: displayTitle ?? this.displayTitle,
-      author: author ?? this.author,
-      narrator: narrator ?? this.narrator,
-      seriesName: seriesName ?? this.seriesName,
-      seriesIndex: seriesIndex ?? this.seriesIndex,
-      folderPath: folderPath,
-      coverPath: coverPath ?? this.coverPath,
-      totalDurationMs: totalDurationMs ?? this.totalDurationMs,
-      formatKind: formatKind,
-      contentHash: contentHash,
-      addedAtMs: addedAtMs,
-      hasCustomMetadata: hasCustomMetadata ?? this.hasCustomMetadata,
-    );
-  }
-
   Map<String, Object?> toMap() => {
         'id': id,
         'root_id': rootId,
@@ -165,6 +135,70 @@ class Book {
         addedAtMs: (map['added_at_ms'] as int?) ?? 0,
         hasCustomMetadata: ((map['has_custom_metadata'] as int?) ?? 0) == 1,
       );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Book &&
+          id == other.id &&
+          rootId == other.rootId &&
+          rawAlbum == other.rawAlbum &&
+          displayTitle == other.displayTitle &&
+          author == other.author &&
+          narrator == other.narrator &&
+          seriesName == other.seriesName &&
+          seriesIndex == other.seriesIndex &&
+          folderPath == other.folderPath &&
+          coverPath == other.coverPath &&
+          totalDurationMs == other.totalDurationMs &&
+          formatKind == other.formatKind &&
+          contentHash == other.contentHash &&
+          addedAtMs == other.addedAtMs &&
+          hasCustomMetadata == other.hasCustomMetadata;
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        rootId,
+        rawAlbum,
+        displayTitle,
+        author,
+        narrator,
+        seriesName,
+        seriesIndex,
+        folderPath,
+        coverPath,
+        totalDurationMs,
+        formatKind,
+        contentHash,
+        addedAtMs,
+        hasCustomMetadata,
+      );
+}
+
+/// Selective metadata overrides applied across multiple books in one batch.
+class BookMetadataBatchPatch {
+  const BookMetadataBatchPatch({
+    this.updateAuthor = false,
+    this.author,
+    this.updateNarrator = false,
+    this.narrator,
+    this.updateSeriesName = false,
+    this.seriesName,
+    this.updateCover = false,
+    this.coverPathsByBookId = const {},
+    this.seriesIndicesByBookId,
+  });
+
+  final bool updateAuthor;
+  final String? author;
+  final bool updateNarrator;
+  final String? narrator;
+  final bool updateSeriesName;
+  final String? seriesName;
+  final bool updateCover;
+  final Map<String, String?> coverPathsByBookId;
+  final Map<String, String>? seriesIndicesByBookId;
 }
 
 class Chapter {
@@ -189,25 +223,6 @@ class Chapter {
   final int durationMs;
   final int? trackNum;
   final int? discNum;
-
-  int get endOffsetMs => startOffsetMs + durationMs;
-
-  Chapter copyWith({
-    int? durationMs,
-    String? title,
-  }) {
-    return Chapter(
-      id: id,
-      bookId: bookId,
-      indexNum: indexNum,
-      title: title ?? this.title,
-      filePath: filePath,
-      startOffsetMs: startOffsetMs,
-      durationMs: durationMs ?? this.durationMs,
-      trackNum: trackNum,
-      discNum: discNum,
-    );
-  }
 
   Map<String, Object?> toMap() => {
         'id': id,
@@ -311,6 +326,48 @@ class Bookmark {
       );
 }
 
+enum LibraryGroupBy {
+  none('none', 'All'),
+  series('series', 'Series'),
+  author('author', 'Author'),
+  narrator('narrator', 'Narrator');
+
+  const LibraryGroupBy(this.dbValue, this.label);
+
+  final String dbValue;
+  final String label;
+
+  static LibraryGroupBy fromDb(String? value) {
+    return LibraryGroupBy.values.firstWhere(
+      (g) => g.dbValue == value,
+      orElse: () => LibraryGroupBy.none,
+    );
+  }
+}
+
+enum LibraryGroupStyle {
+  inline('inline'),
+  shelf('shelf'),
+  stack('stack');
+
+  const LibraryGroupStyle(this.dbValue);
+
+  final String dbValue;
+
+  static LibraryGroupStyle fromDb(String? value) {
+    return LibraryGroupStyle.values.firstWhere(
+      (s) => s.dbValue == value,
+      orElse: () => LibraryGroupStyle.inline,
+    );
+  }
+}
+
+String normalizeLibraryViewMode(String? value) => switch (value) {
+      'list' => 'list',
+      'grid3' => 'grid3',
+      _ => 'grid',
+    };
+
 class AppSettings {
   const AppSettings({
     this.skipBackSeconds = 15,
@@ -318,6 +375,9 @@ class AppSettings {
     this.accentPreset = 'amber',
     this.libraryViewMode = 'grid',
     this.cleanAlbumPrefixes = true,
+    this.libraryGroupBy = LibraryGroupBy.none,
+    this.libraryGroupStyle = LibraryGroupStyle.inline,
+    this.groupSingleBooks = false,
   });
 
   final int skipBackSeconds;
@@ -325,6 +385,9 @@ class AppSettings {
   final String accentPreset;
   final String libraryViewMode;
   final bool cleanAlbumPrefixes;
+  final LibraryGroupBy libraryGroupBy;
+  final LibraryGroupStyle libraryGroupStyle;
+  final bool groupSingleBooks;
 
   AppSettings copyWith({
     int? skipBackSeconds,
@@ -332,6 +395,9 @@ class AppSettings {
     String? accentPreset,
     String? libraryViewMode,
     bool? cleanAlbumPrefixes,
+    LibraryGroupBy? libraryGroupBy,
+    LibraryGroupStyle? libraryGroupStyle,
+    bool? groupSingleBooks,
   }) {
     return AppSettings(
       skipBackSeconds: skipBackSeconds ?? this.skipBackSeconds,
@@ -339,6 +405,9 @@ class AppSettings {
       accentPreset: accentPreset ?? this.accentPreset,
       libraryViewMode: libraryViewMode ?? this.libraryViewMode,
       cleanAlbumPrefixes: cleanAlbumPrefixes ?? this.cleanAlbumPrefixes,
+      libraryGroupBy: libraryGroupBy ?? this.libraryGroupBy,
+      libraryGroupStyle: libraryGroupStyle ?? this.libraryGroupStyle,
+      groupSingleBooks: groupSingleBooks ?? this.groupSingleBooks,
     );
   }
 
@@ -349,14 +418,48 @@ class AppSettings {
         'accent_preset': accentPreset,
         'library_view_mode': libraryViewMode,
         'clean_album_prefixes': cleanAlbumPrefixes ? 1 : 0,
+        'library_group_by': libraryGroupBy.dbValue,
+        'library_group_style': libraryGroupStyle.dbValue,
+        'group_single_books': groupSingleBooks ? 1 : 0,
       };
 
   factory AppSettings.fromMap(Map<String, Object?> map) => AppSettings(
         skipBackSeconds: (map['skip_back_seconds'] as int?) ?? 15,
         skipForwardSeconds: (map['skip_forward_seconds'] as int?) ?? 15,
         accentPreset: (map['accent_preset'] as String?) ?? 'amber',
-        libraryViewMode: (map['library_view_mode'] as String?) ?? 'grid',
+        libraryViewMode:
+            normalizeLibraryViewMode(map['library_view_mode'] as String?),
         cleanAlbumPrefixes: ((map['clean_album_prefixes'] as int?) ?? 1) == 1,
+        libraryGroupBy:
+            LibraryGroupBy.fromDb(map['library_group_by'] as String?),
+        libraryGroupStyle:
+            LibraryGroupStyle.fromDb(map['library_group_style'] as String?),
+        groupSingleBooks: ((map['group_single_books'] as int?) ?? 0) == 1,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AppSettings &&
+          skipBackSeconds == other.skipBackSeconds &&
+          skipForwardSeconds == other.skipForwardSeconds &&
+          accentPreset == other.accentPreset &&
+          libraryViewMode == other.libraryViewMode &&
+          cleanAlbumPrefixes == other.cleanAlbumPrefixes &&
+          libraryGroupBy == other.libraryGroupBy &&
+          libraryGroupStyle == other.libraryGroupStyle &&
+          groupSingleBooks == other.groupSingleBooks;
+
+  @override
+  int get hashCode => Object.hash(
+        skipBackSeconds,
+        skipForwardSeconds,
+        accentPreset,
+        libraryViewMode,
+        cleanAlbumPrefixes,
+        libraryGroupBy,
+        libraryGroupStyle,
+        groupSingleBooks,
       );
 }
 

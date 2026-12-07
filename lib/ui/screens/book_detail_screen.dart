@@ -6,36 +6,59 @@ import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
+import '../widgets/batch_edit_books_dialog.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
 import '../widgets/mini_player_bar.dart';
 import 'now_playing_screen.dart';
 
-class BookDetailScreen extends ConsumerWidget {
+class BookDetailScreen extends ConsumerStatefulWidget {
   const BookDetailScreen({super.key, required this.bookId});
 
   final String bookId;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<BookDetailScreen> createState() => _BookDetailScreenState();
+}
+
+class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
+  bool _openingPlayer = false;
+
+  @override
+  Widget build(BuildContext context) {
     final booksAsync = ref.watch(booksProvider);
     final details = booksAsync.value
-        ?.where((b) => b.book.id == bookId)
+        ?.where((b) => b.book.id == widget.bookId)
         .firstOrNull;
 
     if (details == null) {
       return Scaffold(
         appBar: AppBar(),
-        body: const Center(child: Text('Book not found.')),
+        body: Center(
+          child: booksAsync.isLoading
+              ? const CircularProgressIndicator()
+              : Text(
+                  booksAsync.hasError
+                      ? 'Could not load book: ${booksAsync.error}'
+                      : 'Book not found.',
+                ),
+        ),
       );
     }
 
-    final activeSnap = ref.watch(playbackSnapshotProvider).value;
-    final isActiveBook = activeSnap?.book?.book.id == details.book.id;
-    final hasMiniPlayer = activeSnap?.book != null;
+    final playbackInfo = ref.watch(
+      playbackSnapshotProvider.select(
+        (s) => (
+          activeBookId: s.value?.book?.book.id,
+          activeChapterId: s.value?.currentChapter?.id,
+        ),
+      ),
+    );
+    final isActiveBook = playbackInfo.activeBookId == details.book.id;
+    final hasMiniPlayer = playbackInfo.activeBookId != null;
     final listBottomPadding = hasMiniPlayer ? 104.0 : 32.0;
     final currentChapterId = isActiveBook
-        ? activeSnap?.currentChapter?.id
+        ? playbackInfo.activeChapterId
         : details.playbackState?.currentChapterId;
     final accent = Theme.of(context).colorScheme.primary;
     final headerColor = Color.alphaBlend(
@@ -54,7 +77,7 @@ class BookDetailScreen extends ConsumerWidget {
           actions: [
             IconButton(
               tooltip: 'Edit info',
-              onPressed: () => _showEditMetadataDialog(context, ref, details.book),
+              onPressed: () => _showEditMetadataDialog(context, details.book),
               icon: const Icon(Icons.edit_outlined),
             ),
           ],
@@ -102,8 +125,9 @@ class BookDetailScreen extends ConsumerWidget {
                                       ),
                                     ),
                                     child: Text(
-                                      details.book.seriesName != null
-                                          ? '${details.book.seriesName} • Book ${details.book.seriesIndex}'
+                                      (details.book.seriesName?.trim().isNotEmpty ==
+                                              true)
+                                          ? '${details.book.seriesName!.trim()} • Book ${details.book.seriesIndex}'
                                           : 'Book ${details.book.seriesIndex}',
                                       style: TextStyle(
                                         color: accent,
@@ -147,7 +171,7 @@ class BookDetailScreen extends ConsumerWidget {
                       children: [
                         Expanded(
                           child: FilledButton.icon(
-                            onPressed: () => _playBook(context, ref, details),
+                            onPressed: () => _playBook(context, details),
                             icon: const Icon(Icons.play_arrow_rounded),
                             label: Text(
                               hasProgress ? 'Continue Listening' : 'Play Book',
@@ -162,7 +186,6 @@ class BookDetailScreen extends ConsumerWidget {
                           OutlinedButton(
                             onPressed: () => _playBook(
                               context,
-                              ref,
                               details,
                               startGlobalMs: 0,
                             ),
@@ -223,14 +246,13 @@ class BookDetailScreen extends ConsumerWidget {
                 headerColor: headerColor,
                 chapterCount: details.chapters.length,
                 bookmarkCount: details.bookmarks.length,
-                accent: accent,
                 tabBar: TabBar(
                   indicatorColor: accent,
                   indicatorSize: TabBarIndicatorSize.label,
                   dividerColor: Colors.transparent,
                   dividerHeight: 0,
                   splashFactory: NoSplash.splashFactory,
-                  overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+                  overlayColor: vellumNoOverlay,
                   labelColor: VellumPalette.textPrimary,
                   unselectedLabelColor: VellumPalette.textSecondary,
                   tabs: [
@@ -284,7 +306,7 @@ class BookDetailScreen extends ConsumerWidget {
                         fontSize: 12.5,
                       ),
                     ),
-                    onTap: () async {
+                    onTap: () => _openInPlayer(context, () async {
                       final handler = ref.read(audioHandlerProvider);
                       if (!isActiveBook) {
                         await ref
@@ -292,14 +314,7 @@ class BookDetailScreen extends ConsumerWidget {
                             .openAndPlayBook(details, autoPlay: false);
                       }
                       await handler.jumpToChapter(index, autoPlay: true);
-                      if (context.mounted) {
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => const NowPlayingScreen(),
-                          ),
-                        );
-                      }
-                    },
+                    }),
                   );
                 },
               ),
@@ -324,7 +339,7 @@ class BookDetailScreen extends ConsumerWidget {
                           ),
                           TextSpan(
                             text:
-                                ' on the player screen to save a spot with a note.',
+                                ' on the player screen to save a spot.',
                           ),
                         ],
                       ),
@@ -343,10 +358,19 @@ class BookDetailScreen extends ConsumerWidget {
                   separatorBuilder: (_, _) => const SizedBox(height: 10),
                   itemBuilder: (context, index) {
                     final bm = details.bookmarks[index];
-                    final ch = details.chapters.firstWhere(
-                      (c) => c.id == bm.chapterId,
-                      orElse: () => details.chapters.first,
-                    );
+                    final ch = details.chapters.isEmpty
+                        ? null
+                        : details.chapters.firstWhere(
+                            (c) => c.id == bm.chapterId,
+                            orElse: () => details.chapters.first,
+                          );
+                    final chTitle = ch != null
+                        ? cleanChapterTitle(
+                            ch.title,
+                            bookTitle: details.book.displayTitle,
+                            rawAlbum: details.book.rawAlbum,
+                          )
+                        : 'Chapter';
                     return Container(
                       decoration: BoxDecoration(
                         color: VellumPalette.surface,
@@ -364,7 +388,7 @@ class BookDetailScreen extends ConsumerWidget {
                         subtitle: Padding(
                           padding: const EdgeInsets.only(top: 4),
                           child: Text(
-                            '${cleanChapterTitle(ch.title, bookTitle: details.book.displayTitle, rawAlbum: details.book.rawAlbum)} • ${formatDuration(bm.positionInChapterMs)}  •  ${formatTimestampDate(bm.createdAtMs)}',
+                            '$chTitle • ${formatDuration(bm.positionInChapterMs)}  •  ${formatTimestampDate(bm.createdAtMs)}',
                             style: vellumTabularStyle.copyWith(
                               color: VellumPalette.textSecondary,
                               fontSize: 12,
@@ -373,7 +397,6 @@ class BookDetailScreen extends ConsumerWidget {
                         ),
                         onTap: () => _playBook(
                           context,
-                          ref,
                           details,
                           startGlobalMs: bm.globalPositionMs,
                         ),
@@ -382,16 +405,12 @@ class BookDetailScreen extends ConsumerWidget {
                             if (action == 'edit') {
                               final updated = await showBookmarkNoteDialog(
                                 context,
-                                chapterTitle: cleanChapterTitle(
-                                  ch.title,
-                                  bookTitle: details.book.displayTitle,
-                                  rawAlbum: details.book.rawAlbum,
-                                ),
+                                chapterTitle: chTitle,
                                 positionInChapterMs: bm.positionInChapterMs,
                                 initialNote: bm.note,
                                 isEditing: true,
                               );
-                              if (updated != null) {
+                              if (updated != null && context.mounted) {
                                 await ref
                                     .read(libraryControllerProvider)
                                     .updateBookmarkNote(bm.id, updated);
@@ -419,29 +438,38 @@ class BookDetailScreen extends ConsumerWidget {
     );
   }
 
-  Future<void> _playBook(
+  Future<void> _openInPlayer(
     BuildContext context,
-    WidgetRef ref,
-    BookWithDetails details, {
-    int? startGlobalMs,
-  }) async {
-    await ref.read(libraryControllerProvider).openAndPlayBook(
-          details,
-          autoPlay: true,
-          startGlobalMs: startGlobalMs,
-        );
-    if (context.mounted) {
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => const NowPlayingScreen(),
-        ),
-      );
+    Future<void> Function() preparePlayback,
+  ) async {
+    if (_openingPlayer) return;
+    _openingPlayer = true;
+    try {
+      await preparePlayback();
+      if (context.mounted) {
+        openNowPlayingScreen(context);
+      }
+    } finally {
+      if (mounted) _openingPlayer = false;
     }
   }
 
+  Future<void> _playBook(
+    BuildContext context,
+    BookWithDetails details, {
+    int? startGlobalMs,
+  }) =>
+      _openInPlayer(
+        context,
+        () => ref.read(libraryControllerProvider).openAndPlayBook(
+              details,
+              autoPlay: true,
+              startGlobalMs: startGlobalMs,
+            ),
+      );
+
   Future<void> _showEditMetadataDialog(
     BuildContext context,
-    WidgetRef ref,
     Book book,
   ) async {
     final result = await showDialog<_MetadataEditResult>(
@@ -452,7 +480,7 @@ class BookDetailScreen extends ConsumerWidget {
             ref.read(libraryControllerProvider).pickCoverImage(),
       ),
     );
-    if (result == null) return;
+    if (result == null || !context.mounted) return;
     final controller = ref.read(libraryControllerProvider);
     if (result.resetToTags) {
       await controller.resetBookMetadata(book);
@@ -536,24 +564,6 @@ class _EditBookMetadataDialogState extends State<_EditBookMetadataDialog> {
     super.dispose();
   }
 
-  InputDecoration _fieldDecoration(String label) => InputDecoration(
-        labelText: label,
-        labelStyle: const TextStyle(color: VellumPalette.textSecondary),
-        filled: true,
-        fillColor: VellumPalette.bg,
-        isDense: true,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: VellumPalette.hairline),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: VellumPalette.hairline),
-        ),
-      );
-
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
@@ -570,20 +580,23 @@ class _EditBookMetadataDialogState extends State<_EditBookMetadataDialog> {
           children: [
             TextField(
               controller: _titleController,
-              decoration: _fieldDecoration('Title'),
+              decoration: const InputDecoration(labelText: 'Title'),
               textCapitalization: TextCapitalization.words,
+              textInputAction: TextInputAction.next,
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _authorController,
-              decoration: _fieldDecoration('Author'),
+              decoration: const InputDecoration(labelText: 'Author'),
               textCapitalization: TextCapitalization.words,
+              textInputAction: TextInputAction.next,
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _narratorController,
-              decoration: _fieldDecoration('Narrator'),
+              decoration: const InputDecoration(labelText: 'Narrator'),
               textCapitalization: TextCapitalization.words,
+              textInputAction: TextInputAction.next,
             ),
             const SizedBox(height: 10),
             Row(
@@ -592,85 +605,51 @@ class _EditBookMetadataDialogState extends State<_EditBookMetadataDialog> {
                   flex: 2,
                   child: TextField(
                     controller: _seriesNameController,
-                    decoration: _fieldDecoration('Series'),
+                    decoration: const InputDecoration(labelText: 'Series'),
                     textCapitalization: TextCapitalization.words,
+                    textInputAction: TextInputAction.next,
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
                     controller: _seriesIndexController,
-                    decoration: _fieldDecoration('Book #'),
+                    decoration: const InputDecoration(labelText: 'Book #'),
+                    textInputAction: TextInputAction.done,
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () async {
-                      final picked = await widget.onPickCover();
-                      if (picked != null && mounted) {
-                        setState(() => _coverPath = picked);
-                      }
-                    },
-                    icon: const Icon(Icons.image_outlined, size: 17),
-                    label: Text(
-                      _coverPath != null ? 'Change Cover' : 'Choose Cover',
-                    ),
-                  ),
-                ),
-                if (_coverPath != null) ...[
-                  const SizedBox(width: 8),
-                  IconButton(
-                    tooltip: 'Clear cover',
-                    onPressed: () => setState(() => _coverPath = null),
-                    icon: const Icon(Icons.hide_image_outlined),
-                  ),
-                ],
-              ],
+            VellumCoverPickerRow(
+              coverPath: _coverPath,
+              onPick: () async {
+                final picked = await widget.onPickCover();
+                if (picked != null && mounted) {
+                  setState(() => _coverPath = picked);
+                }
+              },
+              onClear: () => setState(() => _coverPath = null),
             ),
           ],
         ),
       ),
       actions: [
-        Row(
-          children: [
-            TextButton.icon(
-              onPressed: () => Navigator.of(context).pop(
-                const _MetadataEditResult(resetToTags: true),
-              ),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-              ),
-              icon: const Icon(Icons.restore_rounded, size: 17),
-              label: const Text('Reset'),
+        VellumEditDialogActions(
+          onReset: () => Navigator.of(context).pop(
+            const _MetadataEditResult(resetToTags: true),
+          ),
+          onCancel: () => Navigator.of(context).pop(),
+          onSave: () => Navigator.of(context).pop(
+            _MetadataEditResult(
+              displayTitle: _titleController.text,
+              author: _authorController.text,
+              narrator: _narratorController.text,
+              seriesName: _seriesNameController.text,
+              seriesIndex: _seriesIndexController.text,
+              coverPath: _coverPath,
             ),
-            const Spacer(),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-              ),
-              child: const Text('Cancel'),
-            ),
-            const SizedBox(width: 6),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(
-                _MetadataEditResult(
-                  displayTitle: _titleController.text,
-                  author: _authorController.text,
-                  narrator: _narratorController.text,
-                  seriesName: _seriesNameController.text,
-                  seriesIndex: _seriesIndexController.text,
-                  coverPath: _coverPath,
-                ),
-              ),
-              child: const Text('Save'),
-            ),
-          ],
+          ),
         ),
       ],
     );
@@ -683,14 +662,12 @@ class _TabHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.headerColor,
     required this.chapterCount,
     required this.bookmarkCount,
-    required this.accent,
   });
 
   final TabBar tabBar;
   final Color headerColor;
   final int chapterCount;
   final int bookmarkCount;
-  final Color accent;
 
   @override
   double get minExtent => tabBar.preferredSize.height;
@@ -723,7 +700,6 @@ class _TabHeaderDelegate extends SliverPersistentHeaderDelegate {
   bool shouldRebuild(covariant _TabHeaderDelegate oldDelegate) {
     return oldDelegate.headerColor != headerColor ||
         oldDelegate.chapterCount != chapterCount ||
-        oldDelegate.bookmarkCount != bookmarkCount ||
-        oldDelegate.accent != accent;
+        oldDelegate.bookmarkCount != bookmarkCount;
   }
 }
