@@ -33,7 +33,7 @@ class VellumDatabase {
     if (!_settingsChanged.isClosed) _settingsChanged.add(settings);
   }
 
-  static const int _schemaVersion = 6;
+  static const int _schemaVersion = 7;
 
   static OpenDatabaseOptions _buildOptions({bool enableWal = false}) =>
       OpenDatabaseOptions(
@@ -100,6 +100,15 @@ class VellumDatabase {
     }
     if (oldVersion < 6) {
       await _createIndexes(db);
+    }
+    if (oldVersion < 7) {
+      final cols = await db.rawQuery('PRAGMA table_info(playback_states)');
+      final hasCol = cols.any((c) => c['name'] == 'playback_speed');
+      if (!hasCol) {
+        await db.execute(
+          'ALTER TABLE playback_states ADD COLUMN playback_speed REAL NOT NULL DEFAULT 1.0',
+        );
+      }
     }
   }
 
@@ -176,6 +185,7 @@ class VellumDatabase {
         global_position_ms INTEGER NOT NULL DEFAULT 0,
         last_played_at_ms INTEGER NOT NULL DEFAULT 0,
         is_finished INTEGER NOT NULL DEFAULT 0,
+        playback_speed REAL NOT NULL DEFAULT 1.0,
         FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
       )
     ''');

@@ -249,6 +249,25 @@ class Chapter {
       );
 }
 
+const double minPlaybackSpeed = 0.5;
+const double maxPlaybackSpeed = 3.0;
+
+/// Clamps [speed] to `[0.5, 3.0]` and snaps to the nearest `0.05x` step.
+double normalizePlaybackSpeed(double speed) {
+  if (!speed.isFinite) return 1.0;
+  final clamped = speed.clamp(minPlaybackSpeed, maxPlaybackSpeed);
+  return (clamped * 20).round() / 20.0;
+}
+
+/// Formats playback speed cleanly (`1.0x`, `1.25x`, `1.5x`, `0.85x`).
+String formatPlaybackSpeed(double speed) {
+  final s = normalizePlaybackSpeed(speed);
+  final twoDec = s.toStringAsFixed(2);
+  final trimmed =
+      twoDec.endsWith('0') ? twoDec.substring(0, twoDec.length - 1) : twoDec;
+  return '${trimmed}x';
+}
+
 class PlaybackStateRecord {
   const PlaybackStateRecord({
     required this.bookId,
@@ -257,6 +276,7 @@ class PlaybackStateRecord {
     required this.globalPositionMs,
     required this.lastPlayedAtMs,
     this.isFinished = false,
+    this.playbackSpeed = 1.0,
   });
 
   final String bookId;
@@ -265,6 +285,7 @@ class PlaybackStateRecord {
   final int globalPositionMs;
   final int lastPlayedAtMs;
   final bool isFinished;
+  final double playbackSpeed;
 
   Map<String, Object?> toMap() => {
         'book_id': bookId,
@@ -273,6 +294,7 @@ class PlaybackStateRecord {
         'global_position_ms': globalPositionMs,
         'last_played_at_ms': lastPlayedAtMs,
         'is_finished': isFinished ? 1 : 0,
+        'playback_speed': playbackSpeed,
       };
 
   factory PlaybackStateRecord.fromMap(Map<String, Object?> map) =>
@@ -283,6 +305,9 @@ class PlaybackStateRecord {
         globalPositionMs: (map['global_position_ms'] as int?) ?? 0,
         lastPlayedAtMs: (map['last_played_at_ms'] as int?) ?? 0,
         isFinished: ((map['is_finished'] as int?) ?? 0) == 1,
+        playbackSpeed: normalizePlaybackSpeed(
+          ((map['playback_speed'] as num?)?.toDouble()) ?? 1.0,
+        ),
       );
 }
 

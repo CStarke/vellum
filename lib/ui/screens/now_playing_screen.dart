@@ -11,6 +11,7 @@ import '../theme/vellum_theme.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
 import '../widgets/play_pause_button.dart';
+import '../widgets/playback_speed_sheet.dart';
 import '../widgets/skip_arrow_icon.dart';
 import '../widgets/sleep_timer_sheet.dart';
 import 'book_detail_screen.dart';
@@ -138,6 +139,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
     final accent = Theme.of(context).colorScheme.primary;
     final remainingInBookMs =
         (snap.totalDurationMs - snap.globalPositionMs).clamp(0, 1 << 30);
+    final adjustedRemainingInBookMs =
+        (remainingInBookMs / snap.playbackSpeed).round();
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -176,20 +179,6 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                     ? null
                     : () => _addBookmark(context, book, chapter, snap),
                 icon: const Icon(Icons.bookmark_add_outlined),
-              ),
-              IconButton(
-                tooltip:
-                    sleepTimer.isActive ? 'Sleep timer active' : 'Sleep timer',
-                onPressed: () => showSleepTimerSheet(
-                  context,
-                  hasChapter: chapter != null,
-                ),
-                icon: Icon(
-                  sleepTimer.isActive
-                      ? Icons.bedtime_rounded
-                      : Icons.bedtime_outlined,
-                  color: sleepTimer.isActive ? accent : null,
-                ),
               ),
               IconButton(
                 tooltip: 'Book details & bookmarks',
@@ -241,7 +230,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                         constraints.maxHeight < 520 || scaled16 > 22;
                     final cover = ConstrainedBox(
                       constraints: BoxConstraints(
-                        maxWidth: isCramped ? 200 : 280,
+                        maxWidth: isCramped ? 200 : 348,
                       ),
                         child: BookCover(
                           book: book,
@@ -262,11 +251,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                 if (!isCramped) const Spacer(flex: 1),
                                 isCramped
                                     ? cover
-                                    : Flexible(flex: 6, child: cover),
-                                  if (isCramped)
-                                    const SizedBox(height: 16)
-                                  else
-                                    const Spacer(flex: 1),
+                                    : Flexible(flex: 9, child: cover),
+                                  SizedBox(height: isCramped ? 16 : 26),
                                   Text(
                                     book.displayTitle,
                                     textAlign: TextAlign.center,
@@ -289,7 +275,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                       fontSize: 14,
                                     ),
                                   ),
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 10),
                                   if (chapter != null)
                                     Container(
                                       padding: const EdgeInsets.symmetric(
@@ -368,9 +354,10 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                       horizontal: 2,
                                     ),
                                     child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
                                       children: [
                                         Flexible(
-                                          fit: FlexFit.loose,
                                           child: _ToggleableTimeLabel(
                                             text: _showBookProgress
                                                 ? 'Book ${(snap.progressFraction * 100).round()}%'
@@ -383,86 +370,11 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                             ),
                                           ),
                                         ),
-                                        Expanded(
-                                          child: Center(
-                                            child: AnimatedSwitcher(
-                                              duration: const Duration(
-                                                milliseconds: 180,
-                                              ),
-                                              child: sleepTimer.isActive
-                                                  ? VellumNoSplashInkWell(
-                                                      key: ValueKey(
-                                                        sleepTimer.mode,
-                                                      ),
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                        16,
-                                                      ),
-                                                      onTap: () =>
-                                                          showSleepTimerSheet(
-                                                        context,
-                                                        hasChapter:
-                                                            chapter != null,
-                                                      ),
-                                                      child: Padding(
-                                                        padding:
-                                                            const EdgeInsets
-                                                                .symmetric(
-                                                          horizontal: 6,
-                                                          vertical: 4,
-                                                        ),
-                                                        child: Row(
-                                                          mainAxisSize:
-                                                              MainAxisSize.min,
-                                                          children: [
-                                                            Icon(
-                                                              Icons
-                                                                  .bedtime_rounded,
-                                                              size: 13,
-                                                              color: accent,
-                                                            ),
-                                                            const SizedBox(
-                                                              width: 5,
-                                                            ),
-                                                            Flexible(
-                                                              child: Text(
-                                                                sleepTimer.mode ==
-                                                                        SleepTimerMode
-                                                                            .endOfChapter
-                                                                    ? 'End of chapter'
-                                                                    : formatDuration(
-                                                                        sleepTimer
-                                                                            .remaining
-                                                                            .inMilliseconds,
-                                                                      ),
-                                                                maxLines: 1,
-                                                                overflow:
-                                                                    TextOverflow
-                                                                        .ellipsis,
-                                                                style: vellumTabularStyle
-                                                                    .copyWith(
-                                                                  color: accent,
-                                                                  fontSize: 12,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .w600,
-                                                                ),
-                                                              ),
-                                                            ),
-                                                          ],
-                                                        ),
-                                                      ),
-                                                    )
-                                                  : const SizedBox.shrink(),
-                                            ),
-                                          ),
-                                        ),
                                         Flexible(
-                                          fit: FlexFit.loose,
                                           child: _ToggleableTimeLabel(
                                             text: _showBookProgress
                                                 ? formatHumanRemaining(
-                                                    remainingInBookMs,
+                                                    adjustedRemainingInBookMs,
                                                   )
                                                 : '-${formatDuration(remainingChapterSec * 1000)}',
                                             onTap: () => setState(
@@ -565,6 +477,41 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                       ],
                                     ),
                                   ),
+                                  if (isCramped)
+                                    const SizedBox(height: 14)
+                                  else
+                                    const Spacer(flex: 1),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Align(
+                                          alignment: Alignment.centerRight,
+                                          child: _PlaybackSpeedPill(
+                                            speed: snap.playbackSpeed,
+                                            accent: accent,
+                                            onTap: () => showPlaybackSpeedSheet(
+                                              context,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 24),
+                                      Expanded(
+                                        child: Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: _SleepTimerPill(
+                                            sleepTimer: sleepTimer,
+                                            accent: accent,
+                                            onTap: () => showSleepTimerSheet(
+                                              context,
+                                              hasChapter: chapter != null,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  if (!isCramped) const Spacer(flex: 1),
                                 ],
                               ),
                             ),
@@ -730,6 +677,185 @@ class _ToggleableTimeLabel extends StatelessWidget {
             fontSize: 12.5,
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _PlaybackSpeedPill extends StatelessWidget {
+  const _PlaybackSpeedPill({
+    required this.speed,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final double speed;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final normalized = normalizePlaybackSpeed(speed);
+    return _NowPlayingUtilityPill(
+      tooltip: 'Playback speed',
+      icon: Icons.speed_rounded,
+      label: formatPlaybackSpeed(normalized),
+      isActive: normalized != 1.0,
+      accent: accent,
+      onTap: onTap,
+    );
+  }
+}
+
+class _SleepTimerPill extends StatelessWidget {
+  const _SleepTimerPill({
+    required this.sleepTimer,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final SleepTimerState sleepTimer;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = !sleepTimer.isActive
+        ? 'Sleep'
+        : sleepTimer.mode == SleepTimerMode.endOfChapter
+            ? 'Chapter'
+            : formatDuration(sleepTimer.remaining.inMilliseconds);
+
+    return _NowPlayingUtilityPill(
+      tooltip: sleepTimer.isActive ? 'Sleep timer active' : 'Sleep timer',
+      icon: sleepTimer.isActive
+          ? Icons.bedtime_rounded
+          : Icons.bedtime_outlined,
+      label: label,
+      isActive: sleepTimer.isActive,
+      accent: accent,
+      onTap: onTap,
+    );
+  }
+}
+
+class _NowPlayingUtilityPill extends StatelessWidget {
+  const _NowPlayingUtilityPill({
+    required this.tooltip,
+    required this.icon,
+    required this.label,
+    required this.isActive,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final String label;
+  final bool isActive;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = isActive ? accent : VellumPalette.textSecondary;
+
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Tooltip(
+        message: tooltip,
+        child: VellumNoSplashInkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+            decoration: BoxDecoration(
+              color: isActive
+                  ? accent.withValues(alpha: 0.14)
+                  : VellumPalette.surface,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: isActive
+                    ? accent.withValues(alpha: 0.45)
+                    : VellumPalette.hairline,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 15, color: fg),
+                const SizedBox(width: 6),
+                _FixedDigitText(
+                  label,
+                  style: vellumTabularStyle.copyWith(
+                    color: fg,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Renders text with fixed-width numeric digit cells so countdowns like
+/// `14:59 -> 14:58` never jitter in fonts without OpenType `tnum` tables.
+class _FixedDigitText extends StatelessWidget {
+  const _FixedDigitText(this.text, {required this.style});
+
+  final String text;
+  final TextStyle style;
+
+  static final RegExp _digitPattern = RegExp(r'[0-9]');
+
+  double _maxDigitWidth(TextScaler textScaler) {
+    final painter = TextPainter(
+      textDirection: TextDirection.ltr,
+      textScaler: textScaler,
+    );
+    var maxWidth = 0.0;
+    try {
+      for (var d = 0; d <= 9; d++) {
+        painter
+          ..text = TextSpan(text: '$d', style: style)
+          ..layout();
+        if (painter.width > maxWidth) maxWidth = painter.width;
+      }
+    } finally {
+      painter.dispose();
+    }
+    return maxWidth;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_digitPattern.hasMatch(text)) {
+      return Text(text, style: style);
+    }
+
+    final digitWidth = _maxDigitWidth(MediaQuery.textScalerOf(context));
+    return Semantics(
+      container: true,
+      label: text,
+      excludeSemantics: true,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final rune in text.runes)
+            SizedBox(
+              width: rune >= 0x30 && rune <= 0x39 ? digitWidth : null,
+              child: Text(
+                String.fromCharCode(rune),
+                textAlign: TextAlign.center,
+                softWrap: false,
+                style: style,
+              ),
+            ),
+        ],
       ),
     );
   }

@@ -22,6 +22,7 @@ class ActivePlaybackSnapshot {
     this.globalPositionMs = 0,
     this.isPlaying = false,
     this.isLoading = false,
+    this.playbackSpeed = 1.0,
     this.errorMessage,
   });
 
@@ -32,6 +33,7 @@ class ActivePlaybackSnapshot {
   final int globalPositionMs;
   final bool isPlaying;
   final bool isLoading;
+  final double playbackSpeed;
   final String? errorMessage;
 
   Chapter? get currentChapter {
@@ -82,6 +84,7 @@ class VellumAudioHandler extends BaseAudioHandler {
   AppSettings _settings = const AppSettings();
   int _lastPersistedAtMs = 0;
   int _lastChapterIdx = 0;
+  double _currentSpeed = 1.0;
   bool _sourceReady = false;
   bool _wasPlaying = false;
   bool _disposed = false;
@@ -179,6 +182,9 @@ class VellumAudioHandler extends BaseAudioHandler {
           final target =
               _timeline!.fromGlobalMs(last.playbackState?.globalPositionMs ?? 0);
           _lastChapterIdx = target.chapterIndex;
+          _currentSpeed = normalizePlaybackSpeed(
+            last.playbackState?.playbackSpeed ?? 1.0,
+          );
           _sourceReady = false;
           _wasPlaying = false;
           _smartRewind.markColdRestore(globalPositionMs: target.globalPositionMs);
@@ -296,6 +302,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     _sourceReady = false;
     _wasPlaying = false;
     _lastChapterIdx = 0;
+    _currentSpeed = 1.0;
     _smartRewind.reset();
     _sleepTimer.cancel();
     await _player.stop();
@@ -331,6 +338,9 @@ class VellumAudioHandler extends BaseAudioHandler {
     }
 
     final nextTimeline = BookTimeline(details.chapters);
+    _currentSpeed = normalizePlaybackSpeed(
+      details.playbackState?.playbackSpeed ?? 1.0,
+    );
     final initialGlobal =
         overrideGlobalMs ?? details.playbackState?.globalPositionMs ?? 0;
     final initialTarget = nextTimeline.fromGlobalMs(initialGlobal);
@@ -424,6 +434,9 @@ class VellumAudioHandler extends BaseAudioHandler {
       }
       if (_disposed) return false;
 
+      await _player.setSpeed(_currentSpeed);
+      if (_disposed) return false;
+
       _sourceReady = true;
       _syncOutputs(explicitTarget: target, isLoading: false, clearError: true);
       return true;
@@ -442,6 +455,7 @@ class VellumAudioHandler extends BaseAudioHandler {
           globalPositionMs: target.globalPositionMs,
           isPlaying: false,
           isLoading: false,
+          playbackSpeed: _currentSpeed,
           errorMessage: isPermError
               ? 'Permission denied reading audio file. Allow Audio or All files access in Settings and retry.'
               : 'Unable to open audio file: $e',
@@ -572,6 +586,23 @@ class VellumAudioHandler extends BaseAudioHandler {
         );
       });
 
+  Future<void> setPlaybackSpeed(double speed) => _enqueue(() async {
+        if (_disposed) return;
+        final clamped = normalizePlaybackSpeed(speed);
+        if (clamped == _currentSpeed && _snapshot.playbackSpeed == clamped) {
+          return;
+        }
+        _currentSpeed = clamped;
+        if (_sourceReady) {
+          await _player.setSpeed(clamped);
+        }
+        _syncOutputs(publishMediaItem: false);
+        await _persistCurrentSpotLocked(
+          force: true,
+          persistEvenIfUnprepared: true,
+        );
+      });
+
   Future<void> skipBy(int deltaSeconds) => _enqueue(() async {
         if (!await _ensureSourceReadyLocked()) return;
         final timeline = _timeline;
@@ -691,6 +722,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         _snapshot.positionInChapterMs == posInChapter &&
         _snapshot.globalPositionMs == globalMs &&
         _snapshot.isPlaying == playing &&
+        _snapshot.playbackSpeed == _currentSpeed &&
         !_snapshot.isLoading) {
       return;
     }
@@ -704,6 +736,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         globalPositionMs: globalMs,
         isPlaying: playing,
         isLoading: false,
+        playbackSpeed: _currentSpeed,
       ),
     );
 
@@ -779,8 +812,12 @@ class VellumAudioHandler extends BaseAudioHandler {
     bool force = false,
     TimelineTarget? explicitTarget,
     bool markFinished = false,
+    bool persistEvenIfUnprepared = false,
   }) async {
-    if (_disposed || (!_sourceReady && explicitTarget == null)) return;
+    if (_disposed ||
+        (!_sourceReady && explicitTarget == null && !persistEvenIfUnprepared)) {
+      return;
+    }
     final book = _currentBook;
     final timeline = _timeline;
     if (book == null || timeline == null || timeline.chapters.isEmpty) return;
@@ -810,6 +847,7 @@ class VellumAudioHandler extends BaseAudioHandler {
           (allChaptersMeasured &&
               timeline.totalDurationMs > 0 &&
               globalMs >= timeline.totalDurationMs - 1500),
+      playbackSpeed: _currentSpeed,
     );
     await _db.savePlaybackState(record);
     final latest = _currentBook;
@@ -846,6 +884,7 @@ class VellumAudioHandler extends BaseAudioHandler {
               explicitTarget?.globalPositionMs ?? snap.globalPositionMs,
           isPlaying: _player.playing,
           isLoading: isLoading ?? snap.isLoading,
+          playbackSpeed: _currentSpeed,
           errorMessage: clearError ? null : snap.errorMessage,
         ),
       );
@@ -918,7 +957,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         updatePosition: Duration(milliseconds: posMs),
         bufferedPosition:
             ch != null ? _player.bufferedPosition : Duration.zero,
-        speed: 1.0,
+        speed: _currentSpeed,
       ),
     );
   }

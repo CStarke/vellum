@@ -17,7 +17,7 @@ This file tracks all planned features deferred beyond V1 so nothing gets lost be
 ---
 
 ## Phase 2A — Listening Polish
-- [ ] **Playback speed controls** (0.5x–3.0x with pitch preservation) + **per-book speed memory**
+- [x] **Playback speed controls** (0.5x–3.0x with pitch preservation) + **per-book speed memory**
 - [x] **Smart rewind** (automatic 2–5s rewind after pauses)
 - [x] **Sleep timer** (timed countdown + "end of current chapter")
 - [ ] **Audio enhancements**: volume boost / loudness normalization & silence trimming

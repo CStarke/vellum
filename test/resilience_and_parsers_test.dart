@@ -240,7 +240,7 @@ void main() {
       expect(details.bookmarks.first.note, 'Important spot');
     });
 
-    test('v4 -> v6 migration preserves bookmarks and creates indexes', () async {
+    test('v4 -> v7 migration preserves bookmarks, defaults speed, and creates indexes', () async {
       final dbPath = p.join(tempDir.path, 'v4_to_v6.db');
       final rawDb = await databaseFactory.openDatabase(
         dbPath,
@@ -308,6 +308,11 @@ void main() {
               'total_duration_ms': 1000, 'format_kind': 'm4b',
               'content_hash': 'h', 'added_at_ms': 42,
             });
+            await db.insert('playback_states', {
+              'book_id': 'bk1', 'current_chapter_id': 'c1',
+              'position_in_chapter_ms': 50, 'global_position_ms': 50,
+              'last_played_at_ms': 99,
+            });
             await db.insert('bookmarks', {
               'id': 'bm_v4', 'book_id': 'bk1', 'chapter_id': 'c1',
               'position_in_chapter_ms': 10, 'global_position_ms': 10,
@@ -323,6 +328,20 @@ void main() {
       final book = await upgraded.getBookWithDetails('bk1');
       expect(book, isNotNull);
       expect(book!.bookmarks.single.note, 'Kept');
+      expect(book.playbackState?.playbackSpeed, 1.0);
+
+      await upgraded.savePlaybackState(
+        const PlaybackStateRecord(
+          bookId: 'bk1',
+          currentChapterId: 'c1',
+          positionInChapterMs: 50,
+          globalPositionMs: 50,
+          lastPlayedAtMs: 120,
+          playbackSpeed: 1.75,
+        ),
+      );
+      final afterSpeed = await upgraded.getBookWithDetails('bk1');
+      expect(afterSpeed!.playbackState?.playbackSpeed, 1.75);
       await upgraded.close();
 
       final verifyDb = await databaseFactory.openDatabase(

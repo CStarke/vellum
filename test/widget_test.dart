@@ -19,10 +19,13 @@ import 'package:vellum/ui/widgets/folder_flight_overlay.dart';
 import 'package:vellum/ui/widgets/library_book_tiles.dart';
 import 'package:vellum/ui/widgets/mini_player_bar.dart';
 import 'package:vellum/ui/widgets/play_pause_button.dart';
+import 'package:vellum/ui/widgets/playback_speed_sheet.dart';
 import 'package:vellum/ui/widgets/skip_arrow_icon.dart';
+import 'package:vellum/ui/widgets/sleep_timer_sheet.dart';
 
 class _FakeAudioHandler extends Fake implements VellumAudioHandler {
   final List<int> skippedSeconds = [];
+  final List<double> speedCalls = [];
   int prevCount = 0;
   int nextCount = 0;
   int playCount = 0;
@@ -68,6 +71,11 @@ class _FakeAudioHandler extends Fake implements VellumAudioHandler {
   @override
   Future<void> skipBy(int deltaSeconds) async {
     skippedSeconds.add(deltaSeconds);
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    speedCalls.add(speed);
   }
 
   @override
@@ -1307,7 +1315,7 @@ void main() {
     await tester.tap(find.text('15 min'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Sleep timer active'), findsOneWidget);
-    expect(find.text('15:00'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('15:00')), findsOneWidget);
 
     // Custom chip opens the 2-input Hour/Minute modal.
     await tester.tap(find.byTooltip('Sleep timer active'));
@@ -1323,7 +1331,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('Update timer'));
     await tester.pumpAndSettle();
-    expect(find.text('1:15:00'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('1:15:00')), findsOneWidget);
 
     await tester.tap(find.byTooltip('Sleep timer active'));
     await tester.pumpAndSettle();
@@ -1333,14 +1341,14 @@ void main() {
 
     await tester.tap(find.text('End of current chapter'));
     await tester.pumpAndSettle();
-    expect(find.text('End of chapter'), findsOneWidget);
+    expect(find.text('Chapter'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Sleep timer active'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Off'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Sleep timer'), findsOneWidget);
-    expect(find.text('End of chapter'), findsNothing);
+    expect(find.text('Chapter'), findsNothing);
   });
 
   testWidgets(
@@ -2331,5 +2339,316 @@ void main() {
     expect(find.text('2 selected'), findsNothing);
     expect(find.text('1'), findsNothing);
     expect(find.text('2'), findsNothing);
+  });
+
+  testWidgets(
+      'NowPlayingScreen speed pill opens PlaybackSpeedSheet and scales remaining time',
+      (tester) async {
+    final handler = _FakeAudioHandler();
+    addTearDown(handler.disposeSleepTimer);
+
+    const ch = Chapter(
+      id: 'c1',
+      bookId: 'b1',
+      indexNum: 0,
+      title: 'Chapter 1',
+      filePath: '/tmp/01.mp3',
+      startOffsetMs: 0,
+      durationMs: 3600000,
+    );
+    const details = BookWithDetails(
+      book: Book(
+        id: 'b1',
+        rootId: 'r1',
+        rawAlbum: 'Test Book',
+        displayTitle: 'Test Book',
+        folderPath: '/tmp',
+        totalDurationMs: 3600000,
+        formatKind: AudiobookFormat.multiFile,
+        contentHash: 'h',
+        addedAtMs: 0,
+      ),
+      chapters: [ch],
+    );
+
+    final snapshotController =
+        StreamController<ActivePlaybackSnapshot>.broadcast();
+    addTearDown(snapshotController.close);
+
+    ActivePlaybackSnapshot makeSnapshot(double speed) => ActivePlaybackSnapshot(
+          book: details,
+          currentChapterIndex: 0,
+          positionInChapterMs: 0,
+          globalPositionMs: 0,
+          isPlaying: true,
+          playbackSpeed: speed,
+        );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioHandlerProvider.overrideWithValue(handler),
+          settingsProvider.overrideWith(_TestSettingsNotifier.new),
+          sleepTimerProvider.overrideWith(
+            (ref) => Stream.value(const SleepTimerState.off()),
+          ),
+          playbackSnapshotProvider.overrideWith((ref) async* {
+            yield makeSnapshot(1.0);
+            yield* snapshotController.stream;
+          }),
+        ],
+        child: MaterialApp(
+          theme: buildVellumTheme('amber'),
+          home: const NowPlayingScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel(RegExp(r'1\.0x')), findsOneWidget);
+    await tester.tap(find.byTooltip('Playback speed'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Playback Speed'), findsOneWidget);
+    expect(find.text('1.5x'), findsOneWidget);
+    final sheetFinder = find.byWidgetPredicate(
+      (w) => w.runtimeType.toString() == '_PlaybackSpeedSheet',
+    );
+    final initialSheetSize = tester.getSize(sheetFinder);
+
+    await tester.tap(find.text('1.5x'));
+    await tester.pump();
+    expect(handler.speedCalls, contains(1.5));
+
+    // Simulate handler emitting updated snapshot at 1.5x (60m -> 40m left).
+    snapshotController.add(makeSnapshot(1.5));
+    await tester.pumpAndSettle();
+
+    expect(find.text('40m left in book at 1.5x'), findsOneWidget);
+    expect(tester.getSize(sheetFinder), initialSheetSize);
+
+    await tester.tap(find.byTooltip('Faster (+0.05x)'));
+    await tester.pump();
+    expect(handler.speedCalls.last, 1.55);
+
+    await tester.tap(find.text('Reset'));
+    await tester.pump();
+    expect(handler.speedCalls.last, 1.0);
+
+    // Dismiss sheet and verify speed-scaled Book progress toggle on NowPlayingScreen.
+    Navigator.of(tester.element(find.text('Playback Speed'))).pop();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('00:00'));
+    await tester.pump();
+    expect(find.text('40m left'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PlaybackSpeedSheet aligns scale markers and highlights chips only on release',
+      (tester) async {
+    final handler = _FakeAudioHandler();
+    addTearDown(handler.disposeSleepTimer);
+
+    const ch = Chapter(
+      id: 'c1',
+      bookId: 'b1',
+      indexNum: 0,
+      title: 'Chapter 1',
+      filePath: '/tmp/01.mp3',
+      startOffsetMs: 0,
+      durationMs: 3600000,
+    );
+    const details = BookWithDetails(
+      book: Book(
+        id: 'b1',
+        rootId: 'r1',
+        rawAlbum: 'Test Book',
+        displayTitle: 'Test Book',
+        folderPath: '/tmp',
+        totalDurationMs: 3600000,
+        formatKind: AudiobookFormat.multiFile,
+        contentHash: 'h',
+        addedAtMs: 0,
+      ),
+      chapters: [ch],
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioHandlerProvider.overrideWithValue(handler),
+          settingsProvider.overrideWith(_TestSettingsNotifier.new),
+          sleepTimerProvider.overrideWith(
+            (ref) => Stream.value(const SleepTimerState.off()),
+          ),
+          playbackSnapshotProvider.overrideWith(
+            (ref) => Stream.value(
+              const ActivePlaybackSnapshot(
+                book: details,
+                currentChapterIndex: 0,
+                positionInChapterMs: 0,
+                globalPositionMs: 0,
+                isPlaying: true,
+                playbackSpeed: 1.0,
+              ),
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: buildVellumTheme('amber'),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showPlaybackSpeedSheet(context),
+                child: const Text('Open Speed'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Open Speed'));
+    await tester.pumpAndSettle();
+
+    final scaleFinder = find.byWidgetPredicate(
+      (w) => w.runtimeType.toString() == '_SpeedScaleLabels',
+    );
+    for (final label in ['0.5x', '1.0x', '2.0x', '3.0x']) {
+      expect(
+        find.descendant(of: scaleFinder, matching: find.text(label)),
+        findsOneWidget,
+      );
+    }
+
+    // Tapping on Slider at the horizontal center of the 1.0x / 2.0x scale labels
+    // hits 1.0x and 2.0x directly.
+    final sliderRect = tester.getRect(find.byType(Slider));
+    final marker2x = tester.getCenter(
+      find.descendant(of: scaleFinder, matching: find.text('2.0x')),
+    );
+    await tester.tapAt(Offset(marker2x.dx, sliderRect.center.dy));
+    await tester.pumpAndSettle();
+    expect(handler.speedCalls.last, 2.0);
+
+    final marker1x = tester.getCenter(
+      find.descendant(of: scaleFinder, matching: find.text('1.0x')),
+    );
+    await tester.tapAt(Offset(marker1x.dx, sliderRect.center.dy));
+    await tester.pumpAndSettle();
+    expect(handler.speedCalls.last, 1.0);
+
+    // Drag from 1.0x to 2.0x: no preset chip should highlight while dragging,
+    // and 2.0x should highlight once released.
+    Color? chipBackground(double speed) {
+      final label = '${speed}x';
+      final buttons = find.ancestor(
+        of: find.text(label).last,
+        matching: find.byType(OutlinedButton),
+      );
+      return tester
+          .widget<OutlinedButton>(buttons.first)
+          .style
+          ?.backgroundColor
+          ?.resolve({});
+    }
+
+    final resetVisibilityFinder = find.ancestor(
+      of: find.text('Reset'),
+      matching: find.byType(Visibility),
+    );
+    Container readoutCard() => tester.widget<Container>(
+          find
+              .ancestor(
+                of: find.byTooltip('Slower (-0.05x)'),
+                matching: find.byType(Container),
+              )
+              .first,
+        );
+    Color? cardColor() => (readoutCard().decoration! as BoxDecoration).color;
+
+    final unselectedBg = chipBackground(2.5);
+    final gesture =
+        await tester.startGesture(Offset(marker1x.dx, sliderRect.center.dy));
+    await gesture.moveTo(Offset(marker2x.dx, sliderRect.center.dy));
+    await tester.pump();
+
+    expect(chipBackground(1.0), unselectedBg);
+    expect(chipBackground(2.0), unselectedBg);
+    expect(tester.widget<Visibility>(resetVisibilityFinder).visible, isFalse);
+    expect(cardColor(), VellumPalette.surfaceElevated);
+
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(chipBackground(2.0), isNot(unselectedBg));
+    expect(tester.widget<Visibility>(resetVisibilityFinder).visible, isTrue);
+    expect(cardColor(), isNot(VellumPalette.surfaceElevated));
+
+    // Drag from 2.0x back to 1.0x: card highlight and Reset stay visible until release.
+    final backGesture =
+        await tester.startGesture(Offset(marker2x.dx, sliderRect.center.dy));
+    await backGesture.moveTo(Offset(marker1x.dx, sliderRect.center.dy));
+    await tester.pump();
+    expect(tester.widget<Visibility>(resetVisibilityFinder).visible, isTrue);
+    expect(cardColor(), isNot(VellumPalette.surfaceElevated));
+
+    await backGesture.up();
+    await tester.pumpAndSettle();
+    expect(tester.widget<Visibility>(resetVisibilityFinder).visible, isFalse);
+    expect(cardColor(), VellumPalette.surfaceElevated);
+  });
+
+  testWidgets('SleepTimerSheet latches status card visibility to open state',
+      (tester) async {
+    final handler = _FakeAudioHandler();
+    addTearDown(handler.disposeSleepTimer);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioHandlerProvider.overrideWithValue(handler),
+          sleepTimerProvider.overrideWith((ref) async* {
+            yield handler.currentSleepTimer;
+            yield* handler.sleepTimerStream;
+          }),
+        ],
+        child: MaterialApp(
+          theme: buildVellumTheme('amber'),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showSleepTimerSheet(context, hasChapter: true),
+                child: const Text('Open Timer'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open while off -> selecting a preset should NOT pop open the status card mid-close.
+    await tester.tap(find.text('Open Timer'));
+    await tester.pumpAndSettle();
+    expect(find.text('+5m'), findsNothing);
+
+    await tester.tap(find.text('15 min'));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(find.text('+5m'), findsNothing);
+    expect(find.text('Off'), findsNothing);
+    await tester.pumpAndSettle();
+
+    // Re-open while active -> status card IS visible and stays visible while Off closes.
+    await tester.tap(find.text('Open Timer'));
+    await tester.pumpAndSettle();
+    expect(find.text('+5m'), findsOneWidget);
+    expect(find.text('Off'), findsOneWidget);
+
+    await tester.tap(find.text('Off'));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(find.text('+5m'), findsOneWidget);
+    await tester.pumpAndSettle();
   });
 }

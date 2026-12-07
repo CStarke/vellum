@@ -43,10 +43,26 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
     ('Custom', null),
   ];
 
+  late final bool _showStatusCardOnOpen;
+  SleepTimerState? _lastActiveTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Decide status-card visibility once on open so selecting a preset or
+    // tapping Off does not pop/collapse the layout mid-dismiss animation.
+    _showStatusCardOnOpen =
+        ref.read(sleepTimerProvider).value?.isActive ?? false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final timer =
         ref.watch(sleepTimerProvider).value ?? const SleepTimerState.off();
+    if (timer.isActive) {
+      _lastActiveTimer = timer;
+    }
+    final cardTimer = timer.isActive ? timer : _lastActiveTimer;
     final handler = ref.read(audioHandlerProvider);
     final accent = Theme.of(context).colorScheme.primary;
 
@@ -73,7 +89,7 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                 ),
               ],
             ),
-            if (timer.isActive) ...[
+            if (_showStatusCardOnOpen && cardTimer != null) ...[
               const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.symmetric(
@@ -92,9 +108,11 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            timer.mode == SleepTimerMode.endOfChapter
+                            cardTimer.mode == SleepTimerMode.endOfChapter
                                 ? 'End of chapter'
-                                : formatDuration(timer.remaining.inMilliseconds),
+                                : formatDuration(
+                                    cardTimer.remaining.inMilliseconds,
+                                  ),
                             style: vellumTabularStyle.copyWith(
                               color: VellumPalette.textPrimary,
                               fontSize: 18,
@@ -103,7 +121,7 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            timer.mode == SleepTimerMode.endOfChapter
+                            cardTimer.mode == SleepTimerMode.endOfChapter
                                 ? 'Pauses when the current chapter ends'
                                 : 'Pauses when the timer runs out',
                             style: const TextStyle(
@@ -114,7 +132,7 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                         ],
                       ),
                     ),
-                    if (timer.mode == SleepTimerMode.countdown)
+                    if (cardTimer.mode == SleepTimerMode.countdown)
                       TextButton(
                         onPressed: () =>
                             handler.extendSleepTimer(const Duration(minutes: 5)),
