@@ -9,6 +9,7 @@ import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import '../../core/db/vellum_database.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/title_cleaner.dart';
+import 'android_auto_library.dart';
 import 'book_timeline.dart';
 import 'sleep_timer.dart';
 import 'smart_rewind.dart';
@@ -91,6 +92,8 @@ class VellumAudioHandler extends BaseAudioHandler {
   Future<void> _commandQueue = Future.value();
 
   final SmartRewindPolicy _smartRewind = SmartRewindPolicy();
+  final AndroidAutoLibrary _androidAuto = AndroidAutoLibrary();
+  final Map<String, Sink<Map<String, dynamic>>> _childrenSinks = {};
   SleepTimerController? _sleepTimerController;
   SleepTimerController get _sleepTimer => _sleepTimerController ??=
       SleepTimerController(onExpire: _onSleepTimerExpired);
@@ -160,6 +163,14 @@ class VellumAudioHandler extends BaseAudioHandler {
           androidNotificationChannelName: 'Vellum Playback',
           androidNotificationOngoing: true,
           androidStopForegroundOnPause: true,
+          androidBrowsableRootExtras: <String, dynamic>{
+            'android.media.browse.SEARCH_SUPPORTED': true,
+            AndroidContentStyle.supportedKey: true,
+            AndroidContentStyle.browsableHintKey:
+                AndroidContentStyle.categoryListItemHintValue,
+            AndroidContentStyle.playableHintKey:
+                AndroidContentStyle.listItemHintValue,
+          },
         ),
       );
     } else {
@@ -205,8 +216,12 @@ class VellumAudioHandler extends BaseAudioHandler {
     );
     _booksSub = _db.bookChanges.listen(
       (changedBookIds) {
+        if (_disposed) return;
+        for (final sink in _childrenSinks.values) {
+          sink.add(const <String, dynamic>{});
+        }
         final activeId = _currentBook?.book.id;
-        if (_disposed || activeId == null) return;
+        if (activeId == null) return;
         if (changedBookIds == null || changedBookIds.contains(activeId)) {
           unawaited(
             _enqueue(() => _syncActiveBookFromDbLocked(activeId))
@@ -518,7 +533,11 @@ class VellumAudioHandler extends BaseAudioHandler {
   }
 
   Future<void> _startPlayingLocked() async {
-    await _player.play();
+    // just_audio's play() Future stays pending until pause/stop/completion;
+    // awaiting it here would deadlock _commandQueue against pause/skip/seek.
+    unawaited(
+      _player.play().catchError((Object _, StackTrace _) {}),
+    );
     _syncOutputs(clearError: true);
     await _persistCurrentSpotLocked(force: true);
   }
@@ -566,10 +585,118 @@ class VellumAudioHandler extends BaseAudioHandler {
   Future<void> fastForward() => skipBy(_settings.skipForwardSeconds);
 
   @override
-  Future<void> skipToPrevious() => jumpToPreviousChapter();
+  Future<void> skipToPrevious() => rewind();
 
   @override
-  Future<void> skipToNext() => jumpToNextChapter();
+  Future<void> skipToNext() => fastForward();
+
+  @override
+  Future<List<MediaItem>> getChildren(
+    String parentMediaId, [
+    Map<String, dynamic>? options,
+  ]) async {
+    if (_disposed) return const [];
+    if (parentMediaId == AndroidAutoLibrary.rootId) {
+      return _androidAuto.getChildren(const [], parentMediaId);
+    }
+    final books = await _db.getAllBooksWithDetails();
+    return _androidAuto.getChildren(books, parentMediaId);
+  }
+
+  @override
+  subscribeToChildren(String parentMediaId) {
+    final stream = super.subscribeToChildren(parentMediaId);
+    _childrenSinks[parentMediaId] ??= stream as Sink<Map<String, dynamic>>;
+    return stream;
+  }
+
+  @override
+  Future<MediaItem?> getMediaItem(String mediaId) async {
+    if (_disposed) return null;
+    final books = await _db.getAllBooksWithDetails();
+    return _androidAuto.getMediaItem(books, mediaId);
+  }
+
+  @override
+  Future<List<MediaItem>> search(
+    String query, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    if (_disposed) return const [];
+    final books = await _db.getAllBooksWithDetails();
+    return _androidAuto.search(books, query);
+  }
+
+  @override
+  Future<void> prepareFromMediaId(
+    String mediaId, [
+    Map<String, dynamic>? extras,
+  ]) =>
+      _openFromMediaId(mediaId, autoPlay: false);
+
+  @override
+  Future<void> playFromMediaId(
+    String mediaId, [
+    Map<String, dynamic>? extras,
+  ]) =>
+      _openFromMediaId(mediaId, autoPlay: true);
+
+  @override
+  Future<void> prepareFromSearch(
+    String query, [
+    Map<String, dynamic>? extras,
+  ]) =>
+      _openFromSearch(query, autoPlay: false);
+
+  @override
+  Future<void> playFromSearch(
+    String query, [
+    Map<String, dynamic>? extras,
+  ]) =>
+      _openFromSearch(query, autoPlay: true);
+
+  Future<void> _openFromMediaId(
+    String mediaId, {
+    required bool autoPlay,
+  }) async {
+    if (_disposed) return;
+    final bookId = AndroidAutoLibrary.parseBookId(mediaId);
+    if (bookId == null) return;
+    await _openResolvedBook(
+      () => _db.getBookWithDetails(bookId),
+      autoPlay: autoPlay,
+    );
+  }
+
+  Future<void> _openFromSearch(
+    String query, {
+    required bool autoPlay,
+  }) async {
+    if (_disposed) return;
+    final books = await _db.getAllBooksWithDetails();
+    final match = _androidAuto.findBestBookForSearch(books, query);
+    if (match == null) return;
+    await _openResolvedBook(() async => match, autoPlay: autoPlay);
+  }
+
+  Future<void> _openResolvedBook(
+    Future<BookWithDetails?> Function() resolveBook, {
+    required bool autoPlay,
+  }) async {
+    final details = await resolveBook();
+    if (_disposed || details == null || details.chapters.isEmpty) return;
+
+    if (_currentBook?.book.id == details.book.id) {
+      if (autoPlay) {
+        await play();
+      } else {
+        await _enqueue(() => _ensureSourceReadyLocked());
+      }
+      return;
+    }
+
+    await openBook(details, autoPlay: autoPlay);
+  }
 
   @override
   Future<void> seek(Duration position) => _enqueue(() async {
@@ -903,7 +1030,6 @@ class VellumAudioHandler extends BaseAudioHandler {
   }
 
   MediaItem _mediaItemForChapter(Book book, Chapter ch) {
-    final cover = book.coverPath?.trim();
     return MediaItem(
       id: ch.id,
       album: book.displayTitle,
@@ -914,7 +1040,7 @@ class VellumAudioHandler extends BaseAudioHandler {
       ),
       artist: book.creditLine,
       duration: ch.durationMs > 0 ? Duration(milliseconds: ch.durationMs) : null,
-      artUri: (cover != null && cover.isNotEmpty) ? Uri.file(cover) : null,
+      artUri: resolveCoverArtUri(book.coverPath),
     );
   }
 
@@ -973,6 +1099,10 @@ class VellumAudioHandler extends BaseAudioHandler {
     await _stateSub?.cancel();
     await _idxSub?.cancel();
     await _durSub?.cancel();
+    for (final sink in _childrenSinks.values) {
+      sink.close();
+    }
+    _childrenSinks.clear();
     await _player.dispose();
     await _sleepTimerController?.dispose();
     await _snapshotController.close();

@@ -1373,7 +1373,7 @@ class _LibrarySectionHeader extends StatelessWidget {
       ),
     );
     if (onBack == null) return content;
-    return InkWell(
+    return VellumNoSplashInkWell(
       onTap: onBack,
       borderRadius: BorderRadius.circular(10),
       child: content,

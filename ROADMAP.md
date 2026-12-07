@@ -27,8 +27,8 @@ This file tracks all planned features deferred beyond V1 so nothing gets lost be
 ---
 
 ## Phase 2B — In-Car, Hardware & Apple Ecosystem
-- [ ] **Android Auto** integration (`AudioService` `MediaBrowserService` library tree, voice/car controls)
-- [ ] **Bluetooth headphone button remapping** (intercept Next/Prev track media buttons to trigger configurable ±skip seconds instead of jumping chapters)
+- [x] **Android Auto** integration (`AudioService` `MediaBrowserService` library tree, voice/car controls)
+- [x] **Bluetooth headphone button remapping** (intercept Next/Prev track media buttons to trigger configurable ±skip seconds instead of jumping chapters)
 - [ ] **iOS build & TestFlight/device validation** (no Mac desktop build required, though macOS remains compatible)
 - [ ] **Windows System Media Transport Controls (SMTC)** deep integration for lock-screen/media overlay ±skip buttons
 
