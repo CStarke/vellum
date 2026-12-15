@@ -142,88 +142,76 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
     final adjustedRemainingInBookMs =
         (remainingInBookMs / snap.playbackSpeed).round();
 
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(kToolbarHeight),
+    return ClipRect(
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragUpdate: _onDismissDragUpdate,
+        onVerticalDragEnd: _onDismissDragEnd,
         child: ValueListenableBuilder<double>(
           valueListenable: _dismissDragDy,
-          builder: (context, dragDy, appBarChild) {
-            final dragFade = (1.0 - dragDy / 140).clamp(0.0, 1.0);
-            return Opacity(opacity: dragFade, child: appBarChild);
+          builder: (context, dragDy, pageChild) {
+            final dragCornerRadius = (dragDy / 40).clamp(0.0, 1.0) * 24;
+            return Transform.translate(
+              offset: Offset(0, dragDy),
+              child: ClipRRect(
+                borderRadius: BorderRadius.vertical(
+                  top: Radius.circular(dragCornerRadius),
+                ),
+                child: pageChild,
+              ),
+            );
           },
-          child: AppBar(
+          child: Scaffold(
             backgroundColor: VellumPalette.bg,
-            surfaceTintColor: Colors.transparent,
-            leading: IconButton(
-              icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
-              onPressed: () => Navigator.of(context).pop(),
-            ),
-            title: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'NOW LISTENING',
-                style: vellumDisplayStyle.copyWith(
-                  color: accent,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.3,
-                ),
+            appBar: AppBar(
+              backgroundColor: VellumPalette.bg,
+              surfaceTintColor: Colors.transparent,
+              leading: IconButton(
+                icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
+                onPressed: () => Navigator.of(context).pop(),
               ),
-            ),
-            actions: [
-              IconButton(
-                tooltip: 'Add bookmark',
-                onPressed: chapter == null
-                    ? null
-                    : () => _addBookmark(context, book, chapter, snap),
-                icon: const Icon(Icons.bookmark_add_outlined),
-              ),
-              IconButton(
-                tooltip: 'Book details & bookmarks',
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => BookDetailScreen(bookId: book.id),
-                    ),
-                  );
-                },
-                icon: const Icon(Icons.info_outline_rounded),
-              ),
-              IconButton(
-                tooltip: 'Chapters',
-                onPressed: () => _showChaptersSheet(context, bookDetails, snap),
-                icon: const Icon(Icons.format_list_numbered_rounded),
-              ),
-            ],
-          ),
-        ),
-      ),
-      body: ClipRect(
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onVerticalDragUpdate: _onDismissDragUpdate,
-          onVerticalDragEnd: _onDismissDragEnd,
-          child: ValueListenableBuilder<double>(
-            valueListenable: _dismissDragDy,
-            builder: (context, dragDy, bodyChild) {
-              final dragCornerRadius = (dragDy / 40).clamp(0.0, 1.0) * 24;
-              return Transform.translate(
-                offset: Offset(0, dragDy),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(dragCornerRadius),
+              title: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'NOW LISTENING',
+                  style: vellumDisplayStyle.copyWith(
+                    color: accent,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.3,
                   ),
-                  child: bodyChild,
                 ),
-              );
-            },
-            child: ColoredBox(
-              color: VellumPalette.bg,
-              child: SafeArea(
-                top: false,
-                child: LayoutBuilder(
+              ),
+              actions: [
+                IconButton(
+                  tooltip: 'Add bookmark',
+                  onPressed: chapter == null
+                      ? null
+                      : () => _addBookmark(context, book, chapter, snap),
+                  icon: const Icon(Icons.bookmark_add_outlined),
+                ),
+                IconButton(
+                  tooltip: 'Book details & bookmarks',
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BookDetailScreen(bookId: book.id),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.info_outline_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Chapters',
+                  onPressed: () => _showChaptersSheet(context, bookDetails, snap),
+                  icon: const Icon(Icons.format_list_numbered_rounded),
+                ),
+              ],
+            ),
+            body: SafeArea(
+              top: false,
+              child: LayoutBuilder(
                   builder: (context, constraints) {
                     final scaled16 = MediaQuery.textScalerOf(context).scale(16);
                     final isCramped =
@@ -526,9 +514,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                 ),
               ),
             ),
-          ),
-        );
-      }
+          );
+        }
 
   Future<void> _addBookmark(
     BuildContext context,

@@ -47,5 +47,10 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
+# Android signing secrets
+/android/key.properties
+*.jks
+*.keystore
+
 # Local test dataset folder
 /VellumTestLibrary/

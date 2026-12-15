@@ -2015,7 +2015,7 @@ void main() {
     expect(find.text('Standalone'), findsNothing);
   });
 
-  test('Android notification skip arrow drawables exist', () {
+  test('Android notification drawables and Play-safe manifest permissions', () {
     expect(
       File('android/app/src/main/res/drawable/ic_media_replay.xml').existsSync(),
       isTrue,
@@ -2025,6 +2025,13 @@ void main() {
           .existsSync(),
       isTrue,
     );
+    expect(
+      File('android/app/src/main/res/drawable/ic_notification.xml').existsSync(),
+      isTrue,
+    );
+    final manifest =
+        File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+    expect(manifest, isNot(contains('MANAGE_EXTERNAL_STORAGE')));
   });
 
   testWidgets('LibraryScreen PopScope closes search without exiting route',

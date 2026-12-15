@@ -351,7 +351,7 @@ class LibraryController {
               const ScanStatus(
                 isScanning: false,
                 error:
-                    'Storage permission is needed to read audiobooks. Grant Audio or All files access and rescan.',
+                    'Storage permission is needed to read audiobooks. Grant Audio access in Settings and rescan.',
               ),
             );
         return false;
@@ -642,8 +642,7 @@ Future<bool> _canOpenFileOrListDir(String path) async {
       )) {
         if (entity is File) {
           final ext = p.extension(entity.path).toLowerCase();
-          if (AudioMetadataParser.supportedExtensions.contains(ext) ||
-              ext == '.cue') {
+          if (AudioMetadataParser.supportedExtensions.contains(ext)) {
             final raf = await entity.open();
             await raf.close();
             return true;
@@ -663,34 +662,24 @@ Future<bool> _canOpenFileOrListDir(String path) async {
   }
 }
 
-/// Ensures Vellum can read local audiobook files on Android 11–17, falling back
-/// to `MANAGE_EXTERNAL_STORAGE` if `READ_MEDIA_AUDIO` is denied or blocked by
-/// Scoped Storage FUSE (`EACCES`).
+/// Ensures Vellum can read local audiobook files on Android using scoped
+/// audio/storage permissions (without `MANAGE_EXTERNAL_STORAGE`), checking
+/// existing grants first so background Android Auto playback never prompts.
 Future<bool> ensureAndroidStorageReadPermission({String? probePath}) async {
   if (!Platform.isAndroid) return true;
 
   try {
-    if (await Permission.manageExternalStorage.isGranted) {
-      return true;
-    }
-
-    var hasMediaPerm = (await Permission.audio.request()).isGranted;
+    var hasMediaPerm =
+        await Permission.audio.isGranted || await Permission.storage.isGranted;
     if (!hasMediaPerm) {
-      hasMediaPerm = (await Permission.storage.request()).isGranted;
-    }
-
-    if (hasMediaPerm) {
-      if (probePath == null || await _canOpenFileOrListDir(probePath)) {
-        return true;
+      hasMediaPerm = (await Permission.audio.request()).isGranted;
+      if (!hasMediaPerm) {
+        hasMediaPerm = (await Permission.storage.request()).isGranted;
       }
     }
-
-    final manageStatus = await Permission.manageExternalStorage.request();
-    if (manageStatus.isGranted) {
-      return true;
-    }
-
-    return hasMediaPerm;
+    if (!hasMediaPerm) return false;
+    if (probePath == null) return true;
+    return await _canOpenFileOrListDir(probePath);
   } catch (_) {
     return false;
   }

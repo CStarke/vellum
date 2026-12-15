@@ -1248,7 +1248,10 @@ class _EmptyLibraryView extends StatelessWidget {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 420),
                 child: Padding(
-                  padding: const EdgeInsets.all(28),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 28,
+                  ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1279,10 +1282,11 @@ class _EmptyLibraryView extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               Text(
-                'Point Vellum at a folder containing multi-chapter audio files (.mp3, .m4a, .flac, .ogg, .opus), .m4b books, or .cue sheets. Your files stay untouched.',
+                'Point Vellum at a folder containing\nmulti-chapter audio files (.mp3, .m4a, .flac, .ogg, .opus),\n.m4b books, or .cue sheets.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: VellumPalette.textSecondary,
+                  fontSize: 12,
                   height: 1.45,
                 ),
               ),

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show Color;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -162,6 +163,8 @@ class VellumAudioHandler extends BaseAudioHandler {
         config: const AudioServiceConfig(
           androidNotificationChannelId: 'dev.vellum.vellum.playback',
           androidNotificationChannelName: 'Vellum Playback',
+          androidNotificationIcon: 'drawable/ic_notification',
+          notificationColor: Color(0xFFD49B54),
           androidNotificationOngoing: true,
           androidStopForegroundOnPause: true,
           androidBrowsableRootExtras: <String, dynamic>{
@@ -476,7 +479,7 @@ class VellumAudioHandler extends BaseAudioHandler {
           isLoading: false,
           playbackSpeed: _currentSpeed,
           errorMessage: isPermError
-              ? 'Permission denied reading audio file. Allow Audio or All files access in Settings and retry.'
+              ? 'Permission denied reading audio file. Allow Audio access in Settings and retry.'
               : 'Unable to open audio file: $e',
         ),
       );
