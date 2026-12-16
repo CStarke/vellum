@@ -208,8 +208,146 @@ class SettingsScreen extends ConsumerWidget {
               }).toList(),
             ),
           ),
+          const SizedBox(height: 24),
+          const _SectionHeader('LISTENING PARTY'),
+          _SettingsCard(
+            padding: const EdgeInsets.all(16),
+            child: _GroupListeningSettingsCard(
+              listenerName: settings.listenerName,
+              relayUrl: settings.groupRelayUrl ?? '',
+              onSaveName: (name) => ref
+                  .read(settingsProvider.notifier)
+                  .patch((s) => s.copyWith(listenerName: name)),
+              onSaveRelayUrl: (url) => ref
+                  .read(settingsProvider.notifier)
+                  .patch((s) => s.copyWith(
+                        groupRelayUrl: url,
+                        clearGroupRelayUrl: url.trim().isEmpty,
+                      )),
+            ),
+          ),
         ],
       ),
+    );
+  }
+}
+
+class _GroupListeningSettingsCard extends StatefulWidget {
+  const _GroupListeningSettingsCard({
+    required this.listenerName,
+    required this.relayUrl,
+    required this.onSaveName,
+    required this.onSaveRelayUrl,
+  });
+
+  final String listenerName;
+  final String relayUrl;
+  final ValueChanged<String> onSaveName;
+  final ValueChanged<String> onSaveRelayUrl;
+
+  @override
+  State<_GroupListeningSettingsCard> createState() =>
+      _GroupListeningSettingsCardState();
+}
+
+class _GroupListeningSettingsCardState
+    extends State<_GroupListeningSettingsCard> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _relayController;
+  late final FocusNode _nameFocus;
+  late final FocusNode _relayFocus;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.listenerName);
+    _relayController = TextEditingController(text: widget.relayUrl);
+    _nameFocus = FocusNode()
+      ..addListener(() {
+        if (!_nameFocus.hasFocus) _commitName();
+      });
+    _relayFocus = FocusNode()
+      ..addListener(() {
+        if (!_relayFocus.hasFocus) _commitRelay();
+      });
+  }
+
+  @override
+  void didUpdateWidget(covariant _GroupListeningSettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_nameFocus.hasFocus && _nameController.text != widget.listenerName) {
+      _nameController.text = widget.listenerName;
+    }
+    if (!_relayFocus.hasFocus && _relayController.text != widget.relayUrl) {
+      _relayController.text = widget.relayUrl;
+    }
+  }
+
+  void _commitName() {
+    final trimmed = _nameController.text.trim();
+    final effective = trimmed.isEmpty ? 'Listener' : trimmed;
+    if (_nameController.text != effective) {
+      _nameController.text = effective;
+    }
+    if (effective != widget.listenerName) {
+      widget.onSaveName(effective);
+    }
+  }
+
+  void _commitRelay() {
+    final trimmed = _relayController.text.trim();
+    if (trimmed != widget.relayUrl) {
+      widget.onSaveRelayUrl(trimmed);
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameFocus.dispose();
+    _relayFocus.dispose();
+    _nameController.dispose();
+    _relayController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _nameController,
+          focusNode: _nameFocus,
+          textCapitalization: TextCapitalization.words,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _commitName(),
+          decoration: const InputDecoration(
+            labelText: 'Display name',
+            hintText: 'Listener',
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _relayController,
+          focusNode: _relayFocus,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _commitRelay(),
+          decoration: const InputDecoration(
+            labelText: 'Sync relay URL',
+            hintText: 'https://vellum-sync-relay.<you>.workers.dev',
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Shown to friends in your listening party. Paste your Cloudflare Worker or local LAN relay URL once deployed.',
+          style: TextStyle(
+            color: VellumPalette.textSecondary,
+            fontSize: 12,
+            height: 1.35,
+          ),
+        ),
+      ],
     );
   }
 }

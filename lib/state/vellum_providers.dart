@@ -11,6 +11,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../core/db/vellum_database.dart';
 import '../core/models/audiobook.dart';
+import '../features/group_listen/group_listen_controller.dart';
 import '../features/library/library_scanner.dart';
 import '../features/library/metadata_parser.dart';
 import '../features/player/sleep_timer.dart';
@@ -235,6 +236,27 @@ final sleepTimerProvider = StreamProvider<SleepTimerState>((ref) {
   return _seededBroadcastStream(
     () => handler.currentSleepTimer,
     handler.sleepTimerStream,
+  );
+});
+
+final groupListenControllerProvider = Provider<GroupListenController>((ref) {
+  final handler = ref.watch(audioHandlerProvider);
+  final db = ref.watch(vellumDatabaseProvider);
+  final controller = GroupListenController(
+    audioHandler: handler,
+    loadLibraryBooks: db.getAllBooksWithDetails,
+    readSettings: () =>
+        ref.read(settingsProvider).value ?? const AppSettings(),
+  );
+  ref.onDispose(controller.dispose);
+  return controller;
+});
+
+final groupListenStateProvider = StreamProvider<GroupListenState>((ref) {
+  final controller = ref.watch(groupListenControllerProvider);
+  return _seededBroadcastStream(
+    () => controller.state,
+    controller.stateStream,
   );
 });
 

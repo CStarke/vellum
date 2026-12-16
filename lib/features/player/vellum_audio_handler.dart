@@ -55,6 +55,41 @@ class ActivePlaybackSnapshot {
   }
 }
 
+enum LocalControlKind {
+  play,
+  pause,
+  skip,
+  seek,
+  speed,
+  openBook,
+}
+
+class LocalPlaybackControlEvent {
+  const LocalPlaybackControlEvent({
+    required this.kind,
+    required this.globalPositionMs,
+    required this.isPlaying,
+    required this.playbackSpeed,
+    this.chapterIndex,
+    this.positionInChapterMs,
+    this.bookTitle,
+    this.totalDurationMs,
+    this.chapterTitle,
+    this.deltaSeconds,
+  });
+
+  final LocalControlKind kind;
+  final int globalPositionMs;
+  final bool isPlaying;
+  final double playbackSpeed;
+  final int? chapterIndex;
+  final int? positionInChapterMs;
+  final String? bookTitle;
+  final int? totalDurationMs;
+  final String? chapterTitle;
+  final int? deltaSeconds;
+}
+
 class VellumAudioHandler extends BaseAudioHandler {
   VellumAudioHandler._(this._db, {this.onEnsureReadPermission}) {
     _bindStreams();
@@ -68,11 +103,51 @@ class VellumAudioHandler extends BaseAudioHandler {
 
   final StreamController<ActivePlaybackSnapshot> _snapshotController =
       StreamController<ActivePlaybackSnapshot>.broadcast();
+  final StreamController<LocalPlaybackControlEvent> _localControlController =
+      StreamController<LocalPlaybackControlEvent>.broadcast();
   ActivePlaybackSnapshot _snapshot = const ActivePlaybackSnapshot();
 
   ActivePlaybackSnapshot get currentSnapshot => _snapshot;
   Stream<ActivePlaybackSnapshot> get snapshotStream =>
       _snapshotController.stream;
+  Stream<LocalPlaybackControlEvent> get localControlEvents =>
+      _localControlController.stream;
+
+  int _remoteSyncDepth = 0;
+
+  Future<T> runRemoteSync<T>(Future<T> Function() action) async {
+    _remoteSyncDepth++;
+    try {
+      return await action();
+    } finally {
+      _remoteSyncDepth--;
+    }
+  }
+
+  void _emitLocalControl(
+    LocalControlKind kind, {
+    int? deltaSeconds,
+    bool? isPlayingOverride,
+  }) {
+    if (_disposed || _remoteSyncDepth > 0 || _localControlController.isClosed) {
+      return;
+    }
+    final snap = _snapshot;
+    _localControlController.add(
+      LocalPlaybackControlEvent(
+        kind: kind,
+        globalPositionMs: snap.globalPositionMs,
+        isPlaying: isPlayingOverride ?? snap.isPlaying,
+        playbackSpeed: snap.playbackSpeed,
+        chapterIndex: snap.currentChapterIndex,
+        positionInChapterMs: snap.positionInChapterMs,
+        bookTitle: snap.book?.book.displayTitle,
+        totalDurationMs: snap.totalDurationMs,
+        chapterTitle: snap.currentChapter?.title,
+        deltaSeconds: deltaSeconds,
+      ),
+    );
+  }
 
   void _setSnapshot(ActivePlaybackSnapshot next) {
     _snapshot = next;
@@ -387,10 +462,11 @@ class VellumAudioHandler extends BaseAudioHandler {
     if (!prepared || _disposed) return;
 
     if (autoPlay) {
-      await _startPlayingLocked();
+      await _startPlayingLocked(emitControl: false);
     } else if (overrideGlobalMs != null || details.playbackState == null) {
       await _persistCurrentSpotLocked(force: true, explicitTarget: target);
     }
+    _emitLocalControl(LocalControlKind.openBook);
   }
 
   /// Prepares [_player] with [details] positioned at [target] without touching
@@ -539,13 +615,16 @@ class VellumAudioHandler extends BaseAudioHandler {
     await _startPlayingLocked();
   }
 
-  Future<void> _startPlayingLocked() async {
+  Future<void> _startPlayingLocked({bool emitControl = true}) async {
     // just_audio's play() Future stays pending until pause/stop/completion;
     // awaiting it here would deadlock _commandQueue against pause/skip/seek.
     unawaited(
       _player.play().catchError((Object _, StackTrace _) {}),
     );
     _syncOutputs(clearError: true);
+    if (emitControl) {
+      _emitLocalControl(LocalControlKind.play, isPlayingOverride: true);
+    }
     await _persistCurrentSpotLocked(force: true);
   }
 
@@ -560,6 +639,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         await _player.pause();
         await _persistCurrentSpotLocked(force: true);
         _syncOutputs(publishMediaItem: false);
+        _emitLocalControl(LocalControlKind.pause, isPlayingOverride: false);
       });
 
   @override
@@ -733,6 +813,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         await _seekToTargetLocked(
           timeline.fromChapter(idx, position.inMilliseconds),
         );
+        _emitLocalControl(LocalControlKind.seek);
       });
 
   Future<void> setPlaybackSpeed(double speed) => _enqueue(() async {
@@ -746,6 +827,7 @@ class VellumAudioHandler extends BaseAudioHandler {
           await _player.setSpeed(clamped);
         }
         _syncOutputs(publishMediaItem: false);
+        _emitLocalControl(LocalControlKind.speed);
         await _persistCurrentSpotLocked(
           force: true,
           persistEvenIfUnprepared: true,
@@ -760,6 +842,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         await _seekToTargetLocked(
           timeline.skipBy(_snapshot.globalPositionMs, deltaSeconds),
         );
+        _emitLocalControl(LocalControlKind.skip, deltaSeconds: deltaSeconds);
       });
 
   Future<void> seekGlobal(int globalPositionMs) => _enqueue(() async {
@@ -768,7 +851,49 @@ class VellumAudioHandler extends BaseAudioHandler {
         if (timeline == null) return;
         _smartRewind.markExplicitSeek();
         await _seekToTargetLocked(timeline.fromGlobalMs(globalPositionMs));
+        _emitLocalControl(LocalControlKind.seek);
       });
+
+  Future<void> applyRemotePlaybackState({
+    required bool playing,
+    int? globalPositionMs,
+    double? speed,
+  }) =>
+      runRemoteSync(
+        () => _enqueue(() async {
+          if (_disposed) return;
+          _smartRewind.markExplicitSeek();
+          if (!await _ensureSourceReadyLocked()) return;
+
+          if (speed != null) {
+            final clamped = normalizePlaybackSpeed(speed);
+            if (clamped != _currentSpeed) {
+              _currentSpeed = clamped;
+              if (_sourceReady) {
+                await _player.setSpeed(clamped);
+              }
+            }
+          }
+
+          if (globalPositionMs != null && _timeline != null) {
+            await _seekToTargetLocked(
+              _timeline!.fromGlobalMs(globalPositionMs),
+              updateSleepTimer: false,
+            );
+          }
+
+          if (playing && !_player.playing) {
+            await _startPlayingLocked(emitControl: false);
+          } else if (!playing && _player.playing) {
+            _wasPlaying = false;
+            await _player.pause();
+            _syncOutputs(publishMediaItem: false);
+            await _persistCurrentSpotLocked(force: true);
+          } else {
+            _syncOutputs(publishMediaItem: false);
+          }
+        }),
+      );
 
   Future<void> jumpToChapter(
     int chapterIndex, {
@@ -794,8 +919,9 @@ class VellumAudioHandler extends BaseAudioHandler {
       timeline.fromChapter(chapterIndex, positionInChapterMs),
     );
     if (autoPlay && !_player.playing) {
-      await _startPlayingLocked();
+      await _startPlayingLocked(emitControl: false);
     }
+    _emitLocalControl(LocalControlKind.seek);
   }
 
   Future<void> jumpToPreviousChapter() => _enqueue(() async {
@@ -1157,6 +1283,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     _childrenSinks.clear();
     await _player.dispose();
     await _sleepTimerController?.dispose();
+    await _localControlController.close();
     await _snapshotController.close();
   }
 }

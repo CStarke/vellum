@@ -54,3 +54,7 @@ app.*.map.json
 
 # Local test dataset folder
 /VellumTestLibrary/
+
+# Cloudflare Worker / Node dependencies & local Wrangler state
+node_modules/
+.wrangler/

@@ -342,6 +342,22 @@ void main() {
       );
       final afterSpeed = await upgraded.getBookWithDetails('bk1');
       expect(afterSpeed!.playbackState?.playbackSpeed, 1.75);
+
+      final initialSettings = await upgraded.getSettings();
+      expect(initialSettings.listenerName, 'Listener');
+      expect(initialSettings.groupRelayUrl, isNull);
+      await upgraded.saveSettings(
+        initialSettings.copyWith(
+          listenerName: 'Maya',
+          groupRelayUrl: 'https://vellum-relay.example.workers.dev',
+        ),
+      );
+      final updatedSettings = await upgraded.getSettings();
+      expect(updatedSettings.listenerName, 'Maya');
+      expect(
+        updatedSettings.groupRelayUrl,
+        'https://vellum-relay.example.workers.dev',
+      );
       await upgraded.close();
 
       final verifyDb = await databaseFactory.openDatabase(

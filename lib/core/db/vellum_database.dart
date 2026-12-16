@@ -33,7 +33,7 @@ class VellumDatabase {
     if (!_settingsChanged.isClosed) _settingsChanged.add(settings);
   }
 
-  static const int _schemaVersion = 7;
+  static const int _schemaVersion = 8;
 
   static OpenDatabaseOptions _buildOptions({bool enableWal = false}) =>
       OpenDatabaseOptions(
@@ -107,6 +107,20 @@ class VellumDatabase {
       if (!hasCol) {
         await db.execute(
           'ALTER TABLE playback_states ADD COLUMN playback_speed REAL NOT NULL DEFAULT 1.0',
+        );
+      }
+    }
+    if (oldVersion < 8) {
+      final cols = await db.rawQuery('PRAGMA table_info(app_settings)');
+      final colNames = cols.map((c) => c['name'] as String?).toSet();
+      if (!colNames.contains('listener_name')) {
+        await db.execute(
+          "ALTER TABLE app_settings ADD COLUMN listener_name TEXT NOT NULL DEFAULT 'Listener'",
+        );
+      }
+      if (!colNames.contains('group_relay_url')) {
+        await db.execute(
+          'ALTER TABLE app_settings ADD COLUMN group_relay_url TEXT',
         );
       }
     }
@@ -213,7 +227,9 @@ class VellumDatabase {
         clean_album_prefixes INTEGER NOT NULL DEFAULT 1,
         library_group_by TEXT NOT NULL DEFAULT 'none',
         library_group_style TEXT NOT NULL DEFAULT 'inline',
-        group_single_books INTEGER NOT NULL DEFAULT 0
+        group_single_books INTEGER NOT NULL DEFAULT 0,
+        listener_name TEXT NOT NULL DEFAULT 'Listener',
+        group_relay_url TEXT
       )
     ''');
 

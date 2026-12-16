@@ -403,6 +403,8 @@ class AppSettings {
     this.libraryGroupBy = LibraryGroupBy.none,
     this.libraryGroupStyle = LibraryGroupStyle.inline,
     this.groupSingleBooks = false,
+    this.listenerName = 'Listener',
+    this.groupRelayUrl,
   });
 
   final int skipBackSeconds;
@@ -413,6 +415,8 @@ class AppSettings {
   final LibraryGroupBy libraryGroupBy;
   final LibraryGroupStyle libraryGroupStyle;
   final bool groupSingleBooks;
+  final String listenerName;
+  final String? groupRelayUrl;
 
   AppSettings copyWith({
     int? skipBackSeconds,
@@ -423,7 +427,12 @@ class AppSettings {
     LibraryGroupBy? libraryGroupBy,
     LibraryGroupStyle? libraryGroupStyle,
     bool? groupSingleBooks,
+    String? listenerName,
+    String? groupRelayUrl,
+    bool clearGroupRelayUrl = false,
   }) {
+    final trimmedName = listenerName?.trim();
+    final trimmedRelay = groupRelayUrl?.trim();
     return AppSettings(
       skipBackSeconds: skipBackSeconds ?? this.skipBackSeconds,
       skipForwardSeconds: skipForwardSeconds ?? this.skipForwardSeconds,
@@ -433,6 +442,14 @@ class AppSettings {
       libraryGroupBy: libraryGroupBy ?? this.libraryGroupBy,
       libraryGroupStyle: libraryGroupStyle ?? this.libraryGroupStyle,
       groupSingleBooks: groupSingleBooks ?? this.groupSingleBooks,
+      listenerName: trimmedName != null && trimmedName.isNotEmpty
+          ? trimmedName
+          : (listenerName != null ? 'Listener' : this.listenerName),
+      groupRelayUrl: clearGroupRelayUrl
+          ? null
+          : (trimmedRelay != null
+              ? (trimmedRelay.isEmpty ? null : trimmedRelay)
+              : this.groupRelayUrl),
     );
   }
 
@@ -446,21 +463,29 @@ class AppSettings {
         'library_group_by': libraryGroupBy.dbValue,
         'library_group_style': libraryGroupStyle.dbValue,
         'group_single_books': groupSingleBooks ? 1 : 0,
+        'listener_name': listenerName,
+        'group_relay_url': groupRelayUrl,
       };
 
-  factory AppSettings.fromMap(Map<String, Object?> map) => AppSettings(
-        skipBackSeconds: (map['skip_back_seconds'] as int?) ?? 15,
-        skipForwardSeconds: (map['skip_forward_seconds'] as int?) ?? 15,
-        accentPreset: (map['accent_preset'] as String?) ?? 'amber',
-        libraryViewMode:
-            normalizeLibraryViewMode(map['library_view_mode'] as String?),
-        cleanAlbumPrefixes: ((map['clean_album_prefixes'] as int?) ?? 1) == 1,
-        libraryGroupBy:
-            LibraryGroupBy.fromDb(map['library_group_by'] as String?),
-        libraryGroupStyle:
-            LibraryGroupStyle.fromDb(map['library_group_style'] as String?),
-        groupSingleBooks: ((map['group_single_books'] as int?) ?? 0) == 1,
-      );
+  factory AppSettings.fromMap(Map<String, Object?> map) {
+    final rawName = ((map['listener_name'] as String?) ?? '').trim();
+    final rawRelay = ((map['group_relay_url'] as String?) ?? '').trim();
+    return AppSettings(
+      skipBackSeconds: (map['skip_back_seconds'] as int?) ?? 15,
+      skipForwardSeconds: (map['skip_forward_seconds'] as int?) ?? 15,
+      accentPreset: (map['accent_preset'] as String?) ?? 'amber',
+      libraryViewMode:
+          normalizeLibraryViewMode(map['library_view_mode'] as String?),
+      cleanAlbumPrefixes: ((map['clean_album_prefixes'] as int?) ?? 1) == 1,
+      libraryGroupBy:
+          LibraryGroupBy.fromDb(map['library_group_by'] as String?),
+      libraryGroupStyle:
+          LibraryGroupStyle.fromDb(map['library_group_style'] as String?),
+      groupSingleBooks: ((map['group_single_books'] as int?) ?? 0) == 1,
+      listenerName: rawName.isEmpty ? 'Listener' : rawName,
+      groupRelayUrl: rawRelay.isEmpty ? null : rawRelay,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -473,7 +498,9 @@ class AppSettings {
           cleanAlbumPrefixes == other.cleanAlbumPrefixes &&
           libraryGroupBy == other.libraryGroupBy &&
           libraryGroupStyle == other.libraryGroupStyle &&
-          groupSingleBooks == other.groupSingleBooks;
+          groupSingleBooks == other.groupSingleBooks &&
+          listenerName == other.listenerName &&
+          groupRelayUrl == other.groupRelayUrl;
 
   @override
   int get hashCode => Object.hash(
@@ -485,6 +512,8 @@ class AppSettings {
         libraryGroupBy,
         libraryGroupStyle,
         groupSingleBooks,
+        listenerName,
+        groupRelayUrl,
       );
 }
 

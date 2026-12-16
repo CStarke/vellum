@@ -4,12 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
+import '../../features/group_listen/group_listen_controller.dart';
 import '../../features/player/sleep_timer.dart';
 import '../../features/player/vellum_audio_handler.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
+import '../widgets/group_listen_sheet.dart';
 import '../widgets/play_pause_button.dart';
 import '../widgets/playback_speed_sheet.dart';
 import '../widgets/skip_arrow_icon.dart';
@@ -137,6 +139,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
     final remainingChapterSec =
         (roundedChapterSec - elapsedChapterSec).clamp(0, roundedChapterSec);
     final accent = Theme.of(context).colorScheme.primary;
+    final groupListen =
+        ref.watch(groupListenStateProvider).value ?? const GroupListenState();
     final remainingInBookMs =
         (snap.totalDurationMs - snap.globalPositionMs).clamp(0, 1 << 30);
     final adjustedRemainingInBookMs =
@@ -184,6 +188,16 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                 ),
               ),
               actions: [
+                IconButton(
+                  tooltip: groupListen.isInRoom
+                      ? 'Listening party (${groupListen.memberCount})'
+                      : 'Listening party',
+                  onPressed: () => showGroupListenSheet(context),
+                  icon: Icon(
+                    Icons.group_rounded,
+                    color: groupListen.isInRoom ? accent : null,
+                  ),
+                ),
                 IconButton(
                   tooltip: 'Add bookmark',
                   onPressed: chapter == null

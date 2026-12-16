@@ -1,14 +1,19 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' show AppExitResponse;
 
+import 'package:app_links/app_links.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/db/vellum_database.dart';
+import 'features/group_listen/sync_protocol.dart';
 import 'features/player/vellum_audio_handler.dart';
 import 'state/vellum_providers.dart';
 import 'ui/screens/library_screen.dart';
 import 'ui/theme/vellum_theme.dart';
+import 'ui/widgets/group_listen_sheet.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,7 +48,9 @@ class VellumApp extends ConsumerStatefulWidget {
 }
 
 class _VellumAppState extends ConsumerState<VellumApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   late final AppLifecycleListener _lifecycleListener;
+  StreamSubscription<Uri>? _linkSub;
 
   @override
   void initState() {
@@ -60,10 +67,40 @@ class _VellumAppState extends ConsumerState<VellumApp> {
         return AppExitResponse.exit;
       },
     );
+    _initDeepLinks();
+  }
+
+  void _initDeepLinks() {
+    if (kIsWeb ||
+        !(Platform.isAndroid || Platform.isIOS || Platform.isMacOS)) {
+      return;
+    }
+    try {
+      final appLinks = AppLinks();
+      appLinks.getInitialLink().then((uri) {
+        if (uri != null) _handleIncomingUri(uri);
+      }).catchError((_) {});
+      _linkSub = appLinks.uriLinkStream.listen(
+        _handleIncomingUri,
+        onError: (_) {},
+      );
+    } catch (_) {
+      // Deep-link plugin unavailable in unit/widget test environments.
+    }
+  }
+
+  void _handleIncomingUri(Uri uri) {
+    if (parseRoomInvite(uri.toString()) == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final navCtx = _navigatorKey.currentContext;
+      if (!mounted || navCtx == null || !navCtx.mounted) return;
+      showGroupListenSheet(navCtx, initialInvite: uri.toString());
+    });
   }
 
   @override
   void dispose() {
+    _linkSub?.cancel();
     _lifecycleListener.dispose();
     super.dispose();
   }
@@ -75,6 +112,7 @@ class _VellumAppState extends ConsumerState<VellumApp> {
     );
 
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'Vellum',
       debugShowCheckedModeBanner: false,
       theme: buildVellumTheme(accentPreset),
