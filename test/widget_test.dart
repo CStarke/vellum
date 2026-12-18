@@ -87,6 +87,18 @@ class _FakeAudioHandler extends Fake implements VellumAudioHandler {
   Future<void> jumpToNextChapter() async {
     nextCount++;
   }
+
+  @override
+  bool get hasMediaForeground => false;
+
+  @override
+  Stream<bool> get mediaForegroundStream => const Stream<bool>.empty();
+
+  @override
+  Future<void> setListeningPartyActive(bool active) async {}
+
+  @override
+  Future<void> setPartyPausedIdleSleep(bool sleep) async {}
 }
 
 class _TestSettingsNotifier extends SettingsNotifier {
@@ -2015,7 +2027,7 @@ void main() {
     expect(find.text('Standalone'), findsNothing);
   });
 
-  test('Android notification drawables and Play-safe manifest permissions', () {
+  test('Android notification drawables, R8 keep rules, and Play-safe manifest', () {
     expect(
       File('android/app/src/main/res/drawable/ic_media_replay.xml').existsSync(),
       isTrue,
@@ -2029,9 +2041,19 @@ void main() {
       File('android/app/src/main/res/drawable/ic_notification.xml').existsSync(),
       isTrue,
     );
+    final keepXml = File('android/app/src/main/res/raw/keep.xml');
+    expect(keepXml.existsSync(), isTrue);
+    final keepContents = keepXml.readAsStringSync();
+    expect(keepContents, contains('@drawable/ic_notification'));
+    expect(keepContents, contains('@drawable/ic_media_replay'));
+    expect(keepContents, contains('@drawable/ic_media_forward_arrow'));
+    expect(keepContents, contains('@drawable/audio_service_*'));
     final manifest =
         File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
     expect(manifest, isNot(contains('MANAGE_EXTERNAL_STORAGE')));
+    expect(manifest, contains('FOREGROUND_SERVICE_REMOTE_MESSAGING'));
+    expect(manifest, contains('PartyKeepaliveService'));
+    expect(manifest, contains('android:foregroundServiceType="remoteMessaging"'));
   });
 
   testWidgets('LibraryScreen PopScope closes search without exiting route',

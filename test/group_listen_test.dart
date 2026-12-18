@@ -2,12 +2,134 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vellum/core/models/audiobook.dart';
+import 'package:vellum/features/group_listen/group_listen_controller.dart';
+import 'package:vellum/features/group_listen/party_keepalive_bridge.dart';
 import 'package:vellum/features/group_listen/sync_protocol.dart';
 import 'package:vellum/features/player/book_timeline.dart';
+import 'package:vellum/features/player/vellum_audio_handler.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../tool/relay.dart';
+
+class _StubAudioHandler extends Fake implements VellumAudioHandler {
+  final List<bool> listeningPartyStates = [];
+  final List<bool> pausedIdleSleepCalls = [];
+  final StreamController<bool> mediaForegroundController =
+      StreamController<bool>.broadcast();
+  bool mediaForeground = false;
+
+  @override
+  bool get isHeldByInterruption => false;
+
+  @override
+  bool get hasMediaForeground => mediaForeground;
+
+  @override
+  Stream<bool> get mediaForegroundStream => mediaForegroundController.stream;
+
+  @override
+  ActivePlaybackSnapshot get currentSnapshot => const ActivePlaybackSnapshot();
+
+  @override
+  Stream<LocalPlaybackControlEvent> get localControlEvents =>
+      const Stream<LocalPlaybackControlEvent>.empty();
+
+  @override
+  Future<void> setListeningPartyActive(bool active) async {
+    listeningPartyStates.add(active);
+  }
+
+  @override
+  Future<void> setPartyPausedIdleSleep(bool sleep) async {
+    pausedIdleSleepCalls.add(sleep);
+  }
+
+  void setMediaForeground(bool value) {
+    mediaForeground = value;
+    mediaForegroundController.add(value);
+  }
+
+  Future<void> closeStreams() => mediaForegroundController.close();
+}
+
+class _RecordingKeepaliveBridge implements PartyKeepaliveBridge {
+  final List<({bool active, String? roomCode, bool needsFallbackService})>
+      syncCalls = [];
+  VoidCallback? onNetworkChanged;
+  VoidCallback? onLeaveRequested;
+  bool disposed = false;
+
+  @override
+  void setCallbacks({
+    VoidCallback? onNetworkChanged,
+    VoidCallback? onLeaveRequested,
+  }) {
+    this.onNetworkChanged = onNetworkChanged;
+    this.onLeaveRequested = onLeaveRequested;
+  }
+
+  @override
+  Future<void> syncState({
+    required bool active,
+    String? roomCode,
+    required bool needsFallbackService,
+  }) async {
+    syncCalls.add((
+      active: active,
+      roomCode: roomCode,
+      needsFallbackService: needsFallbackService,
+    ));
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+  }
+}
+
+class _StubSink extends Fake implements WebSocketSink {
+  _StubSink(this.onClose, [this.onAdd]);
+
+  final Future<void> Function() onClose;
+  final void Function(dynamic data)? onAdd;
+
+  @override
+  void add(dynamic data) => onAdd?.call(data);
+
+  @override
+  Future<void> close([int? closeCode, String? closeReason]) => onClose();
+}
+
+class _StubChannel extends Fake implements WebSocketChannel {
+  _StubChannel({
+    required this.readyFuture,
+    Future<void> Function()? onClose,
+    void Function(dynamic data)? onAdd,
+  }) : _sink = _StubSink(onClose ?? () async {}, onAdd);
+
+  final Future<void> readyFuture;
+  final _StubSink _sink;
+  final StreamController<dynamic> _incoming = StreamController<dynamic>.broadcast();
+
+  void emitServerJson(Map<String, dynamic> payload) {
+    _incoming.add(jsonEncode(payload));
+  }
+
+  Future<void> closeIncoming() => _incoming.close();
+
+  @override
+  Future<void> get ready => readyFuture;
+
+  @override
+  Stream<dynamic> get stream => _incoming.stream;
+
+  @override
+  WebSocketSink get sink => _sink;
+}
 
 BookWithDetails _makeBook({
   required String id,
@@ -328,4 +450,541 @@ void main() {
       expect(pong['serverTimeMs'], isA<int>());
     });
   });
+
+  group('GroupListenController resilience', () {
+    test('leaveRoom exits immediately even if handshake hangs or throws late', () async {
+      final readyCompleter = Completer<void>();
+      final closeHang = Completer<void>();
+      final controller = GroupListenController(
+        audioHandler: _StubAudioHandler(),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) => _StubChannel(
+          readyFuture: readyCompleter.future,
+          onClose: () => closeHang.future,
+        ),
+      );
+      addTearDown(() async {
+        if (!closeHang.isCompleted) closeHang.complete();
+        controller.dispose();
+      });
+
+      final joined = await controller.joinRoom(
+        inviteInput: 'https://vellum-sync-relay.cjstar.workers.dev/r/ABC123',
+      );
+      expect(joined, isTrue);
+      expect(controller.state.isInRoom, isTrue);
+
+      // Tapping Leave while socket/DNS is stuck must reset immediately without
+      // waiting on closeHang or readyCompleter.
+      await controller.leaveRoom();
+      expect(controller.state.isInRoom, isFalse);
+      expect(controller.state.status, GroupListenStatus.idle);
+      expect(controller.state.errorMessage, isNull);
+
+      // Even when the stale socket fails afterwards, state stays cleanly idle.
+      readyCompleter.completeError(
+        const SocketException(
+          "Failed host lookup: 'vellum-sync-relay.cjstar.workers.dev'",
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.isInRoom, isFalse);
+      expect(controller.state.errorMessage, isNull);
+    });
+
+    test('formats DNS lookup failures concisely', () async {
+      final handler = _StubAudioHandler();
+      final controller = GroupListenController(
+        audioHandler: handler,
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) => _StubChannel(
+          readyFuture: Future<void>.error(
+            WebSocketChannelException.from(
+              const SocketException(
+                "Failed host lookup: 'vellum-sync-relay.cjstar.workers.dev'",
+              ),
+            ),
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'ABC123',
+        fallbackRelayUrl: 'https://custom-relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        controller.state.errorMessage,
+        "Can't reach https://custom-relay.example.com. Check your Sync relay URL link, your internet connection, or switch off restricted public Wi-Fi.",
+      );
+      await controller.leaveRoom();
+      expect(handler.listeningPartyStates, [true, false]);
+    });
+
+    test('keepalive bridge tracks fallback service, media handoff, and leave', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      final bridge = _RecordingKeepaliveBridge();
+      final channels = <_StubChannel>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: bridge,
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          final ch = _StubChannel(readyFuture: Future.value());
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'ROOM42',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(bridge.syncCalls.last.active, isTrue);
+      expect(bridge.syncCalls.last.roomCode, 'ROOM42');
+      expect(bridge.syncCalls.last.needsFallbackService, isTrue);
+
+      // Entering media foreground drops the duplicate fallback service cleanly.
+      handler.setMediaForeground(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.syncCalls.last.active, isTrue);
+      expect(bridge.syncCalls.last.needsFallbackService, isFalse);
+
+      // Notification "Leave" button exits the room immediately.
+      bridge.onLeaveRequested?.call();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.isInRoom, isFalse);
+      expect(bridge.syncCalls.last.active, isFalse);
+      expect(bridge.syncCalls.last.needsFallbackService, isFalse);
+    });
+
+    test('pong watchdog reconnects silent sockets and network change recovers', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      final bridge = _RecordingKeepaliveBridge();
+      var fakeNow = 1000;
+      var connectCount = 0;
+      final channels = <_StubChannel>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: bridge,
+        nowEpochMs: () => fakeNow,
+        heartbeatInterval: const Duration(milliseconds: 25),
+        pongTimeout: const Duration(milliseconds: 60),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          connectCount++;
+          final ch = _StubChannel(readyFuture: Future.value());
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'WDOG12',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(connectCount, 1);
+
+      channels.first.emitServerJson({
+        'type': 'welcome',
+        'clientId': controller.state.clientId,
+        'memberCount': 1,
+        'members': [
+          {'clientId': controller.state.clientId, 'name': 'Listener', 'online': true},
+        ],
+        'state': null,
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.status, GroupListenStatus.connected);
+
+      // Advance fake clock past pongTimeout without any server message -> reconnects.
+      fakeNow += 100;
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(controller.state.status, GroupListenStatus.reconnecting);
+      expect(controller.state.errorMessage, isNull);
+
+      // Trigger network change callback -> connects immediately.
+      await controller.onNetworkChanged();
+      await Future<void>.delayed(Duration.zero);
+      expect(connectCount, greaterThanOrEqualTo(2));
+      channels.last.emitServerJson({
+        'type': 'welcome',
+        'clientId': controller.state.clientId,
+        'memberCount': 1,
+        'members': [
+          {'clientId': controller.state.clientId, 'name': 'Listener', 'online': true},
+        ],
+        'state': null,
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.status, GroupListenStatus.connected);
+    });
+
+    test('welcome resets tracked seq on room recreation and idle sleep pauses locks', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      final bridge = _RecordingKeepaliveBridge();
+      var fakeNow = 10000;
+      final channels = <_StubChannel>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: bridge,
+        nowEpochMs: () => fakeNow,
+        heartbeatInterval: const Duration(milliseconds: 25),
+        pongTimeout: const Duration(seconds: 60),
+        pausedIdleSleepTimeout: const Duration(milliseconds: 500),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          final ch = _StubChannel(readyFuture: Future.value());
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'REBASE',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      channels.first.emitServerJson({
+        'type': 'welcome',
+        'clientId': 'c1',
+        'members': const [],
+        'state': {
+          'seq': 15,
+          'bookTitle': 'Dune',
+          'totalDurationMs': 600000,
+          'playing': false,
+          'globalPositionMs': 5000,
+          'speed': 1.0,
+          'serverTimeMs': fakeNow,
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.roomState?.seq, 15);
+
+      // Simulate reconnect to recreated room whose seq restarted at 1 -> 2.
+      await controller.onNetworkChanged();
+      await Future<void>.delayed(Duration.zero);
+      channels.last.emitServerJson({
+        'type': 'welcome',
+        'clientId': 'c1',
+        'members': const [],
+        'state': {
+          'seq': 1,
+          'bookTitle': 'Dune',
+          'totalDurationMs': 600000,
+          'playing': false,
+          'globalPositionMs': 9000,
+          'speed': 1.0,
+          'serverTimeMs': fakeNow,
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      channels.last.emitServerJson({
+        'type': 'room_state',
+        'isHeartbeat': false,
+        'state': {
+          'seq': 2,
+          'bookTitle': 'Dune',
+          'totalDurationMs': 600000,
+          'playing': false,
+          'globalPositionMs': 12000,
+          'speed': 1.0,
+          'serverTimeMs': fakeNow,
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.roomState?.seq, 2);
+      expect(controller.state.roomState?.globalPositionMs, 12000);
+
+      // Advance paused idle clock past pausedIdleSleepTimeout -> releases locks.
+      fakeNow += 600;
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(controller.isPausedIdleSleeping, isTrue);
+      expect(handler.pausedIdleSleepCalls, contains(true));
+      expect(bridge.syncCalls.last.active, isFalse);
+
+      // Resuming app wakes back up.
+      await controller.onAppResumed();
+      expect(controller.isPausedIdleSleeping, isFalse);
+      expect(handler.pausedIdleSleepCalls.last, isFalse);
+    });
+
+    test('resolveAudioInterruptionAction ducks in party and pauses solo', () {
+      final duckBegin = AudioInterruptionEvent(true, AudioInterruptionType.duck);
+      final duckEnd = AudioInterruptionEvent(false, AudioInterruptionType.duck);
+      final callBegin = AudioInterruptionEvent(true, AudioInterruptionType.pause);
+      final callEnd = AudioInterruptionEvent(false, AudioInterruptionType.pause);
+
+      // In Listening Party: notification chime ducks instead of pausing.
+      expect(
+        resolveAudioInterruptionAction(
+          duckBegin,
+          inListeningParty: true,
+          isPlaying: true,
+          isDucked: false,
+          pausedByInterruption: false,
+        ),
+        InterruptionAction.duck,
+      );
+      expect(
+        resolveAudioInterruptionAction(
+          duckEnd,
+          inListeningParty: true,
+          isPlaying: true,
+          isDucked: true,
+          pausedByInterruption: false,
+        ),
+        InterruptionAction.unduck,
+      );
+
+      // Solo: notification chime pauses and resumes after finishing.
+      expect(
+        resolveAudioInterruptionAction(
+          duckBegin,
+          inListeningParty: false,
+          isPlaying: true,
+          isDucked: false,
+          pausedByInterruption: false,
+        ),
+        InterruptionAction.pauseLocal,
+      );
+      expect(
+        resolveAudioInterruptionAction(
+          duckEnd,
+          inListeningParty: false,
+          isPlaying: false,
+          isDucked: false,
+          pausedByInterruption: true,
+        ),
+        InterruptionAction.resumeLocal,
+      );
+
+      // Real call / transient focus loss pauses locally then resumes.
+      expect(
+        resolveAudioInterruptionAction(
+          callBegin,
+          inListeningParty: true,
+          isPlaying: true,
+          isDucked: false,
+          pausedByInterruption: false,
+        ),
+        InterruptionAction.pauseLocal,
+      );
+      expect(
+        resolveAudioInterruptionAction(
+          callEnd,
+          inListeningParty: true,
+          isPlaying: false,
+          isDucked: false,
+          pausedByInterruption: true,
+        ),
+        InterruptionAction.resumeLocal,
+      );
+    });
+
+    test('interruption hold ignores heartbeats mid-call and catches up on unpause', () async {
+      final relay = LocalGroupListenRelay();
+      final port = await relay.start();
+      addTearDown(relay.stop);
+
+      final book = _makeBook(
+        id: 'b-party',
+        title: 'The Hobbit',
+        durationMs: 3600000,
+      );
+      final controlController =
+          StreamController<LocalPlaybackControlEvent>.broadcast();
+      addTearDown(controlController.close);
+
+      var held = false;
+      var localSnapshot = ActivePlaybackSnapshot(
+        book: book,
+        timeline: BookTimeline(book.chapters),
+        currentChapterIndex: 0,
+        positionInChapterMs: 10000,
+        globalPositionMs: 10000,
+        isPlaying: false,
+      );
+      final remoteSyncCalls = <({bool playing, int? globalPositionMs})>[];
+      final syncedCompleter = Completer<void>();
+
+      final handler = _FakePartyAudioHandler(
+        readSnapshot: () => localSnapshot,
+        readHeld: () => held,
+        controlEvents: controlController.stream,
+        onApplyRemote: ({
+          required bool playing,
+          int? globalPositionMs,
+          double? speed,
+        }) async {
+          remoteSyncCalls.add((
+            playing: playing,
+            globalPositionMs: globalPositionMs,
+          ));
+          localSnapshot = ActivePlaybackSnapshot(
+            book: book,
+            timeline: BookTimeline(book.chapters),
+            currentChapterIndex: 0,
+            positionInChapterMs: globalPositionMs ?? localSnapshot.globalPositionMs,
+            globalPositionMs: globalPositionMs ?? localSnapshot.globalPositionMs,
+            isPlaying: playing,
+          );
+          if (!syncedCompleter.isCompleted) syncedCompleter.complete();
+        },
+      );
+
+      // Host advances room to 90s while this listener is paused for a call.
+      final host = await WebSocket.connect('ws://127.0.0.1:$port/ws?room=XYZ789');
+      addTearDown(host.close);
+      final hostEvents = StreamController<Map<String, dynamic>>.broadcast();
+      addTearDown(hostEvents.close);
+      final hostMessages = <Map<String, dynamic>>[];
+      host.listen((raw) {
+        final decoded = (jsonDecode(raw as String) as Map).cast<String, dynamic>();
+        hostMessages.add(decoded);
+        hostEvents.add(decoded);
+      });
+      host.add(jsonEncode({
+        'type': 'join',
+        'clientId': 'host-1',
+        'name': 'Maya',
+        'state': {
+          'bookTitle': 'The Hobbit',
+          'totalDurationMs': 3600000,
+          'playing': true,
+          'globalPositionMs': 90000,
+          'speed': 1.0,
+          'chapterIndex': 0,
+          'chapterTitle': 'Chapter 1',
+          'positionInChapterMs': 90000,
+        },
+      }));
+      await hostEvents.stream.firstWhere((m) => m['type'] == 'welcome');
+
+      // Listener joins while held (e.g., mid-call or headphones unplugged).
+      held = true;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final controller = GroupListenController(
+        audioHandler: handler,
+        loadLibraryBooks: () async => [book],
+        readSettings: () => const AppSettings(listenerName: 'Alex'),
+        nowEpochMs: () => nowMs,
+      );
+      addTearDown(controller.dispose);
+
+      final matchedFuture = controller.stateStream.firstWhere(
+        (s) => s.status == GroupListenStatus.connected && s.matchedBookId == book.book.id,
+      );
+      await controller.joinRoom(
+        inviteInput: 'XYZ789',
+        fallbackRelayUrl: 'ws://127.0.0.1:$port',
+      );
+      await matchedFuture;
+
+      // Held listener must NOT start playing while interrupted.
+      expect(remoteSyncCalls, isEmpty);
+      expect(controller.state.roomState?.globalPositionMs, 90000);
+
+      // Listener finishes call / plugs headphones back in and unpauses at 10s.
+      held = false;
+      localSnapshot = ActivePlaybackSnapshot(
+        book: book,
+        timeline: BookTimeline(book.chapters),
+        currentChapterIndex: 0,
+        positionInChapterMs: 10000,
+        globalPositionMs: 10000,
+        isPlaying: true,
+      );
+      controlController.add(
+        const LocalPlaybackControlEvent(
+          kind: LocalControlKind.play,
+          globalPositionMs: 10000,
+          isPlaying: true,
+          playbackSpeed: 1.0,
+          chapterIndex: 0,
+          positionInChapterMs: 10000,
+          fromInterruptionHold: true,
+        ),
+      );
+      await syncedCompleter.future;
+      await Future<void>.delayed(Duration.zero);
+
+      // Listener caught up to ~90s instead of pulling host back to 10s.
+      expect(remoteSyncCalls.length, 1);
+      expect(remoteSyncCalls.single.playing, isTrue);
+      expect(remoteSyncCalls.single.globalPositionMs, greaterThanOrEqualTo(90000));
+      expect(
+        hostMessages.where((m) => m['type'] == 'room_state'),
+        isEmpty,
+      );
+    });
+  });
+}
+
+class _FakePartyAudioHandler extends Fake implements VellumAudioHandler {
+  _FakePartyAudioHandler({
+    required this.readSnapshot,
+    required this.readHeld,
+    required this.controlEvents,
+    required this.onApplyRemote,
+  });
+
+  final ActivePlaybackSnapshot Function() readSnapshot;
+  final bool Function() readHeld;
+  final Stream<LocalPlaybackControlEvent> controlEvents;
+  final Future<void> Function({
+    required bool playing,
+    int? globalPositionMs,
+    double? speed,
+  }) onApplyRemote;
+
+  @override
+  ActivePlaybackSnapshot get currentSnapshot => readSnapshot();
+
+  @override
+  bool get isHeldByInterruption => readHeld();
+
+  @override
+  bool get hasMediaForeground => false;
+
+  @override
+  Stream<bool> get mediaForegroundStream => const Stream<bool>.empty();
+
+  @override
+  Stream<LocalPlaybackControlEvent> get localControlEvents => controlEvents;
+
+  @override
+  Future<void> setListeningPartyActive(bool active) async {}
+
+  @override
+  Future<void> setPartyPausedIdleSleep(bool sleep) async {}
+
+  @override
+  Future<void> applyRemotePlaybackState({
+    required bool playing,
+    int? globalPositionMs,
+    double? speed,
+  }) =>
+      onApplyRemote(
+        playing: playing,
+        globalPositionMs: globalPositionMs,
+        speed: speed,
+      );
 }

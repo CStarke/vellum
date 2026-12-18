@@ -9,14 +9,17 @@ class RoomMember {
   const RoomMember({
     required this.clientId,
     required this.name,
+    this.online = true,
   });
 
   final String clientId;
   final String name;
+  final bool online;
 
   factory RoomMember.fromMap(Map<String, dynamic> map) => RoomMember(
         clientId: (map['clientId'] as String?) ?? '',
         name: (map['name'] as String?) ?? 'Listener',
+        online: map['online'] != false,
       );
 }
 

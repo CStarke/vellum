@@ -25,7 +25,11 @@ interface ClientMeta {
   name: string;
   joinedAt: number;
   left?: boolean;
+  online?: boolean;
 }
+
+type PendingOfflineMap = Record<string, { name: string; joinedAt: number; deadlineMs: number }>;
+const RECONNECT_GRACE_MS = 120_000;
 
 function normalizeRoomCode(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -118,12 +122,36 @@ export class ListenRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private getMembers(): ClientMeta[] {
+  private getMembers(except?: WebSocket): ClientMeta[] {
     const seen = new Map<string, ClientMeta>();
     for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except) continue;
       const meta = ws.deserializeAttachment() as ClientMeta | null;
       if (meta?.clientId && !meta.left) {
-        seen.set(meta.clientId, meta);
+        seen.set(meta.clientId, { ...meta, online: true });
+      }
+    }
+    return [...seen.values()].sort(
+      (a, b) => a.joinedAt - b.joinedAt || a.clientId.localeCompare(b.clientId),
+    );
+  }
+
+  private getRosterWithPending(
+    pending: PendingOfflineMap,
+    except?: WebSocket,
+  ): ClientMeta[] {
+    const seen = new Map<string, ClientMeta>();
+    for (const member of this.getMembers(except)) {
+      seen.set(member.clientId, member);
+    }
+    for (const [clientId, entry] of Object.entries(pending)) {
+      if (!seen.has(clientId)) {
+        seen.set(clientId, {
+          clientId,
+          name: entry.name,
+          joinedAt: entry.joinedAt,
+          online: false,
+        });
       }
     }
     return [...seen.values()].sort(
@@ -170,10 +198,24 @@ export class ListenRoom extends DurableObject<Env> {
       const clientId = String(msg.clientId ?? '');
       const name = String(msg.name ?? 'Listener').trim() || 'Listener';
       if (!clientId) return;
+
+      const pending =
+        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+      const graceEntry = pending[clientId];
+      const wasGraceReconnect = Boolean(graceEntry);
+      if (wasGraceReconnect) {
+        delete pending[clientId];
+        if (Object.keys(pending).length === 0) {
+          await this.ctx.storage.delete('pendingOffline');
+        } else {
+          await this.ctx.storage.put('pendingOffline', pending);
+        }
+      }
+
       ws.serializeAttachment({
         clientId,
         name,
-        joinedAt: now,
+        joinedAt: graceEntry?.joinedAt ?? now,
       } satisfies ClientMeta);
 
       let state = (await this.ctx.storage.get<RoomState>('state')) ?? null;
@@ -201,7 +243,7 @@ export class ListenRoom extends DurableObject<Env> {
         await this.ctx.storage.put('state', state);
       }
 
-      const members = this.getMembers();
+      const members = this.getRosterWithPending(pending);
       ws.send(
         JSON.stringify({
           type: 'welcome',
@@ -217,7 +259,7 @@ export class ListenRoom extends DurableObject<Env> {
           type: 'presence',
           memberCount: members.length,
           members,
-          message: `${name} joined`,
+          message: wasGraceReconnect ? null : `${name} joined`,
           serverTimeMs: now,
         },
         ws,
@@ -286,8 +328,18 @@ export class ListenRoom extends DurableObject<Env> {
         ws.serializeAttachment({ ...meta, left: true } satisfies ClientMeta);
       }
       ws.close(1000, 'Left room');
-      const members = this.getMembers();
-      if (members.length === 0) {
+      const pending =
+        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+      if (meta?.clientId && pending[meta.clientId]) {
+        delete pending[meta.clientId];
+        if (Object.keys(pending).length === 0) {
+          await this.ctx.storage.delete('pendingOffline');
+        } else {
+          await this.ctx.storage.put('pendingOffline', pending);
+        }
+      }
+      const members = this.getRosterWithPending(pending, ws);
+      if (this.getMembers(ws).length === 0 && Object.keys(pending).length === 0) {
         await this.ctx.storage.deleteAll();
       } else {
         this.broadcast(
@@ -306,24 +358,82 @@ export class ListenRoom extends DurableObject<Env> {
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     const meta = ws.deserializeAttachment() as ClientMeta | null;
-    if (meta?.left) {
-      if (this.getMembers().length === 0) {
+    if (!meta?.clientId || meta.left) {
+      const pending =
+        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+      if (this.getMembers(ws).length === 0 && Object.keys(pending).length === 0) {
         await this.ctx.storage.deleteAll();
       }
       return;
     }
-    const members = this.getMembers().filter((m) => m.clientId !== meta?.clientId);
-    if (members.length === 0) {
+    const members = this.getMembers(ws);
+    // Ignore old socket close when a newer socket with the same clientId is already open.
+    if (members.some((m) => m.clientId === meta.clientId)) {
+      return;
+    }
+    const now = Date.now();
+    const pending =
+      (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+    pending[meta.clientId] = {
+      name: meta.name,
+      joinedAt: meta.joinedAt,
+      deadlineMs: now + RECONNECT_GRACE_MS,
+    };
+    await this.ctx.storage.put('pendingOffline', pending);
+    const earliest = Math.min(...Object.values(pending).map((p) => p.deadlineMs));
+    await this.ctx.storage.setAlarm(earliest);
+    const roster = this.getRosterWithPending(pending, ws);
+    if (members.length > 0) {
+      this.broadcast({
+        type: 'presence',
+        memberCount: roster.length,
+        members: roster,
+        message: null,
+        serverTimeMs: now,
+      });
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const pending =
+      (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+    const expired: Array<{ clientId: string; name: string }> = [];
+    const remaining: PendingOfflineMap = {};
+
+    for (const [id, entry] of Object.entries(pending)) {
+      if (entry.deadlineMs <= now) {
+        expired.push({ clientId: id, name: entry.name });
+      } else {
+        remaining[id] = entry;
+      }
+    }
+
+    const remainingEntries = Object.values(remaining);
+    if (remainingEntries.length === 0) {
+      await this.ctx.storage.delete('pendingOffline');
+    } else {
+      await this.ctx.storage.put('pendingOffline', remaining);
+      const earliest = Math.min(...remainingEntries.map((p) => p.deadlineMs));
+      await this.ctx.storage.setAlarm(earliest);
+    }
+
+    const activeMembers = this.getMembers();
+    if (activeMembers.length === 0 && remainingEntries.length === 0) {
       await this.ctx.storage.deleteAll();
       return;
     }
-    this.broadcast({
-      type: 'presence',
-      memberCount: members.length,
-      members,
-      message: meta ? `${meta.name} disconnected` : null,
-      serverTimeMs: Date.now(),
-    });
+
+    const roster = this.getRosterWithPending(remaining);
+    for (const item of expired) {
+      this.broadcast({
+        type: 'presence',
+        memberCount: roster.length,
+        members: roster,
+        message: `${item.name} disconnected`,
+        serverTimeMs: now,
+      });
+    }
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {

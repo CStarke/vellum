@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -68,6 +70,9 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
   final ValueNotifier<double> _dismissDragDy = ValueNotifier<double>(0);
   late final AnimationController _snapBackController;
   Animation<double>? _snapBackAnim;
+  Timer? _activityHideTimer;
+  String? _activityText;
+  bool _activityVisible = false;
 
   @override
   void initState() {
@@ -84,9 +89,23 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
 
   @override
   void dispose() {
+    _activityHideTimer?.cancel();
     _dismissDragDy.dispose();
     _snapBackController.dispose();
     super.dispose();
+  }
+
+  void _showRemoteActivity(String message) {
+    _activityHideTimer?.cancel();
+    setState(() {
+      _activityText = message;
+      _activityVisible = true;
+    });
+    _activityHideTimer = Timer(const Duration(milliseconds: 4500), () {
+      if (mounted) {
+        setState(() => _activityVisible = false);
+      }
+    });
   }
 
   void _onDismissDragUpdate(DragUpdateDetails details) {
@@ -113,6 +132,17 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(
+      groupListenStateProvider.select((s) => s.value?.remoteActivitySeq ?? 0),
+      (prev, next) {
+        if (prev == null || next <= prev) return;
+        final msg =
+            ref.read(groupListenStateProvider).value?.remoteActivityMessage;
+        if (msg != null && msg.trim().isNotEmpty) {
+          _showRemoteActivity(msg);
+        }
+      },
+    );
     final snap = ref.watch(playbackSnapshotProvider).value;
     final bookDetails = snap?.book;
     final settings = ref.watch(settingsProvider).value ?? const AppSettings();
@@ -356,10 +386,14 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                       horizontal: 2,
                                     ),
                                     child: Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Flexible(
+                                        ConstrainedBox(
+                                          constraints: BoxConstraints(
+                                            maxWidth:
+                                                ((constraints.maxWidth - 52) *
+                                                        0.42)
+                                                    .clamp(0.0, 200.0),
+                                          ),
                                           child: _ToggleableTimeLabel(
                                             text: _showBookProgress
                                                 ? 'Book ${(snap.progressFraction * 100).round()}%'
@@ -372,7 +406,44 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                             ),
                                           ),
                                         ),
-                                        Flexible(
+                                        Expanded(
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                            ),
+                                            child: IgnorePointer(
+                                              child: AnimatedOpacity(
+                                                opacity:
+                                                    _activityVisible ? 1.0 : 0.0,
+                                                duration: _activityVisible
+                                                    ? Duration.zero
+                                                    : const Duration(
+                                                        milliseconds: 500,
+                                                      ),
+                                                curve: Curves.easeOut,
+                                                child: Text(
+                                                  _activityText ?? '',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  textAlign: TextAlign.center,
+                                                  style: TextStyle(
+                                                    color: accent,
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        ConstrainedBox(
+                                          constraints: BoxConstraints(
+                                            maxWidth:
+                                                ((constraints.maxWidth - 52) *
+                                                        0.42)
+                                                    .clamp(0.0, 200.0),
+                                          ),
                                           child: _ToggleableTimeLabel(
                                             text: _showBookProgress
                                                 ? formatHumanRemaining(

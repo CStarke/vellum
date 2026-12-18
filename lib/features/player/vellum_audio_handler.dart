@@ -4,6 +4,7 @@ import 'dart:ui' show Color;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
@@ -76,6 +77,8 @@ class LocalPlaybackControlEvent {
     this.totalDurationMs,
     this.chapterTitle,
     this.deltaSeconds,
+    this.fromInterruptionHold = false,
+    this.isAutoResume = false,
   });
 
   final LocalControlKind kind;
@@ -88,26 +91,102 @@ class LocalPlaybackControlEvent {
   final int? totalDurationMs;
   final String? chapterTitle;
   final int? deltaSeconds;
+  final bool fromInterruptionHold;
+  final bool isAutoResume;
+}
+
+enum InterruptionAction {
+  none,
+  duck,
+  unduck,
+  pauseLocal,
+  resumeLocal,
+  pausePermanent,
+}
+
+/// Decides how an [AudioInterruptionEvent] should affect local playback.
+///
+/// Outside a Listening Party, Android notification chimes (`duck`) pause briefly
+/// like standard spoken-audio players. Inside a Listening Party, notification
+/// chimes lower volume temporarily instead of pausing so friends stay synced.
+InterruptionAction resolveAudioInterruptionAction(
+  AudioInterruptionEvent event, {
+  required bool inListeningParty,
+  required bool isPlaying,
+  required bool isDucked,
+  required bool pausedByInterruption,
+}) {
+  if (event.begin) {
+    switch (event.type) {
+      case AudioInterruptionType.duck:
+        if (!isPlaying) return InterruptionAction.none;
+        return inListeningParty
+            ? InterruptionAction.duck
+            : InterruptionAction.pauseLocal;
+      case AudioInterruptionType.pause:
+        return isPlaying
+            ? InterruptionAction.pauseLocal
+            : InterruptionAction.none;
+      case AudioInterruptionType.unknown:
+        return (isPlaying || pausedByInterruption)
+            ? InterruptionAction.pausePermanent
+            : InterruptionAction.none;
+    }
+  }
+  switch (event.type) {
+    case AudioInterruptionType.duck:
+      if (isDucked) return InterruptionAction.unduck;
+      if (pausedByInterruption) return InterruptionAction.resumeLocal;
+      return InterruptionAction.none;
+    case AudioInterruptionType.pause:
+      if (pausedByInterruption) return InterruptionAction.resumeLocal;
+      return InterruptionAction.none;
+    case AudioInterruptionType.unknown:
+      return InterruptionAction.none;
+  }
 }
 
 class VellumAudioHandler extends BaseAudioHandler {
-  VellumAudioHandler._(this._db, {this.onEnsureReadPermission}) {
+  VellumAudioHandler._(
+    this._db, {
+    this.onEnsureReadPermission,
+    this.audioServiceActive = false,
+  }) {
     _bindStreams();
   }
 
   static const int _persistIntervalMs = 3500;
+  static const double _duckVolume = 0.25;
+  static const int _notificationColorArgb = 0xFFD49B54;
+  static const MethodChannel _audioServiceClientChannel =
+      MethodChannel('com.ryanheise.audio_service.client.methods');
+  static const Map<String, dynamic> _androidBrowsableRootExtras =
+      <String, dynamic>{
+    'android.media.browse.SEARCH_SUPPORTED': true,
+    AndroidContentStyle.supportedKey: true,
+    AndroidContentStyle.browsableHintKey:
+        AndroidContentStyle.categoryListItemHintValue,
+    AndroidContentStyle.playableHintKey:
+        AndroidContentStyle.listItemHintValue,
+  };
 
   final VellumDatabase _db;
   final Future<bool> Function(String filePath)? onEnsureReadPermission;
-  final AudioPlayer _player = AudioPlayer();
+  final bool audioServiceActive;
+  final AudioPlayer _player = AudioPlayer(handleInterruptions: false);
 
   final StreamController<ActivePlaybackSnapshot> _snapshotController =
       StreamController<ActivePlaybackSnapshot>.broadcast();
   final StreamController<LocalPlaybackControlEvent> _localControlController =
       StreamController<LocalPlaybackControlEvent>.broadcast();
+  final StreamController<bool> _mediaForegroundController =
+      StreamController<bool>.broadcast();
   ActivePlaybackSnapshot _snapshot = const ActivePlaybackSnapshot();
 
   ActivePlaybackSnapshot get currentSnapshot => _snapshot;
+  bool get isHeldByInterruption => _heldByInterruption;
+  bool get hasMediaForeground => _hasMediaForeground;
+  Stream<bool> get mediaForegroundStream => _mediaForegroundController.stream;
   Stream<ActivePlaybackSnapshot> get snapshotStream =>
       _snapshotController.stream;
   Stream<LocalPlaybackControlEvent> get localControlEvents =>
@@ -128,6 +207,8 @@ class VellumAudioHandler extends BaseAudioHandler {
     LocalControlKind kind, {
     int? deltaSeconds,
     bool? isPlayingOverride,
+    bool fromInterruptionHold = false,
+    bool isAutoResume = false,
   }) {
     if (_disposed || _remoteSyncDepth > 0 || _localControlController.isClosed) {
       return;
@@ -145,6 +226,8 @@ class VellumAudioHandler extends BaseAudioHandler {
         totalDurationMs: snap.totalDurationMs,
         chapterTitle: snap.currentChapter?.title,
         deltaSeconds: deltaSeconds,
+        fromInterruptionHold: fromInterruptionHold,
+        isAutoResume: isAutoResume,
       ),
     );
   }
@@ -165,6 +248,13 @@ class VellumAudioHandler extends BaseAudioHandler {
   bool _sourceReady = false;
   bool _wasPlaying = false;
   bool _disposed = false;
+  bool _inListeningParty = false;
+  bool _stopForegroundOnPause = true;
+  bool _hasMediaForeground = false;
+  bool _duckedForInterruption = false;
+  bool _pausedByInterruption = false;
+  bool _heldByInterruption = false;
+  Timer? _duckSafetyTimer;
   Future<void> _commandQueue = Future.value();
 
   final SmartRewindPolicy _smartRewind = SmartRewindPolicy();
@@ -201,6 +291,8 @@ class VellumAudioHandler extends BaseAudioHandler {
   StreamSubscription<Duration?>? _durSub;
   StreamSubscription<AppSettings>? _settingsSub;
   StreamSubscription<Set<String>?>? _booksSub;
+  StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
+  StreamSubscription<void>? _noisySub;
 
   Future<void> _enqueue(Future<void> Function() action) {
     final next = _commandQueue
@@ -229,27 +321,25 @@ class VellumAudioHandler extends BaseAudioHandler {
     late final VellumAudioHandler handler;
     if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
       final session = await AudioSession.instance;
-      await session.configure(const AudioSessionConfiguration.speech());
+      await session.configure(
+        const AudioSessionConfiguration.speech().copyWith(
+          androidWillPauseWhenDucked: false,
+        ),
+      );
       handler = await AudioService.init<VellumAudioHandler>(
         builder: () => VellumAudioHandler._(
           db,
           onEnsureReadPermission: onEnsureReadPermission,
+          audioServiceActive: true,
         ),
         config: const AudioServiceConfig(
           androidNotificationChannelId: 'dev.vellum.vellum.playback',
           androidNotificationChannelName: 'Vellum Playback',
           androidNotificationIcon: 'drawable/ic_notification',
-          notificationColor: Color(0xFFD49B54),
+          notificationColor: Color(_notificationColorArgb),
           androidNotificationOngoing: true,
           androidStopForegroundOnPause: true,
-          androidBrowsableRootExtras: <String, dynamic>{
-            'android.media.browse.SEARCH_SUPPORTED': true,
-            AndroidContentStyle.supportedKey: true,
-            AndroidContentStyle.browsableHintKey:
-                AndroidContentStyle.categoryListItemHintValue,
-            AndroidContentStyle.playableHintKey:
-                AndroidContentStyle.listItemHintValue,
-          },
+          androidBrowsableRootExtras: _androidBrowsableRootExtras,
         ),
       );
     } else {
@@ -354,6 +444,172 @@ class VellumAudioHandler extends BaseAudioHandler {
       },
       onError: (Object _, StackTrace _) {},
     );
+    if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+      unawaited(_bindAudioSessionStreams());
+    }
+  }
+
+  Future<void> _bindAudioSessionStreams() async {
+    try {
+      final session = await AudioSession.instance;
+      if (_disposed) return;
+      _noisySub = session.becomingNoisyEventStream.listen((_) {
+        unawaited(
+          _enqueue(() => _pauseForInterruptionLocked(rememberForResume: false))
+              .catchError((Object _, StackTrace _) {}),
+        );
+      });
+      _interruptionSub = session.interruptionEventStream.listen((event) {
+        unawaited(
+          _enqueue(() => _handleAudioInterruptionLocked(event))
+              .catchError((Object _, StackTrace _) {}),
+        );
+      });
+    } catch (_) {
+      // AudioSession unavailable in unit test environments.
+    }
+  }
+
+  void _setHasMediaForeground(bool next) {
+    if (_hasMediaForeground == next) return;
+    _hasMediaForeground = next;
+    if (!_mediaForegroundController.isClosed) {
+      _mediaForegroundController.add(next);
+    }
+  }
+
+  Future<void> _configureAndroidForegroundOnPause({
+    required bool stopForegroundOnPause,
+  }) async {
+    if (_disposed || _stopForegroundOnPause == stopForegroundOnPause) return;
+    _stopForegroundOnPause = stopForegroundOnPause;
+    if (audioServiceActive && Platform.isAndroid) {
+      try {
+        await _audioServiceClientChannel.invokeMethod<void>('configure', {
+          'config': <String, dynamic>{
+            'androidResumeOnClick': true,
+            'androidNotificationChannelId': 'dev.vellum.vellum.playback',
+            'androidNotificationChannelName': 'Vellum Playback',
+            'androidNotificationChannelDescription': null,
+            'notificationColor': _notificationColorArgb,
+            'androidNotificationIcon': 'drawable/ic_notification',
+            'androidShowNotificationBadge': false,
+            'androidNotificationClickStartsActivity': true,
+            'androidNotificationOngoing': stopForegroundOnPause,
+            'androidStopForegroundOnPause': stopForegroundOnPause,
+            'artDownscaleWidth': null,
+            'artDownscaleHeight': null,
+            'fastForwardInterval': 10000,
+            'rewindInterval': 10000,
+            'preloadArtwork': false,
+            'androidBrowsableRootExtras': _androidBrowsableRootExtras,
+          },
+        });
+      } catch (_) {}
+    }
+    if (stopForegroundOnPause && !_player.playing && _hasMediaForeground) {
+      _setHasMediaForeground(false);
+      if (audioServiceActive) {
+        playbackState.add(
+          playbackState.value.copyWith(
+            processingState: AudioProcessingState.idle,
+            playing: false,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> setPartyPausedIdleSleep(bool sleep) async {
+    if (_disposed || !_inListeningParty) return;
+    await _configureAndroidForegroundOnPause(stopForegroundOnPause: sleep);
+  }
+
+  Future<void> setListeningPartyActive(bool active) async {
+    _inListeningParty = active;
+    if (!active) {
+      _heldByInterruption = false;
+    }
+    await _configureAndroidForegroundOnPause(stopForegroundOnPause: !active);
+    if (active || !_duckedForInterruption) {
+      return;
+    }
+    await _enqueue(_restoreDuckVolumeLocked);
+  }
+
+  Future<void> _handleAudioInterruptionLocked(AudioInterruptionEvent event) async {
+    if (_disposed) return;
+    final action = resolveAudioInterruptionAction(
+      event,
+      inListeningParty: _inListeningParty,
+      isPlaying: _player.playing,
+      isDucked: _duckedForInterruption,
+      pausedByInterruption: _pausedByInterruption,
+    );
+    switch (action) {
+      case InterruptionAction.none:
+        return;
+      case InterruptionAction.duck:
+        _duckedForInterruption = true;
+        _duckSafetyTimer?.cancel();
+        _duckSafetyTimer = Timer(const Duration(seconds: 10), () {
+          if (!_disposed && _duckedForInterruption) {
+            unawaited(
+              _enqueue(_restoreDuckVolumeLocked)
+                  .catchError((Object _, StackTrace _) {}),
+            );
+          }
+        });
+        await _player.setVolume(_duckVolume);
+      case InterruptionAction.unduck:
+        await _restoreDuckVolumeLocked();
+      case InterruptionAction.pauseLocal:
+        await _pauseForInterruptionLocked(rememberForResume: true);
+      case InterruptionAction.pausePermanent:
+        await _pauseForInterruptionLocked(rememberForResume: false);
+      case InterruptionAction.resumeLocal:
+        _pausedByInterruption = false;
+        if (!_player.playing && _sourceReady) {
+          final wasHeld = _heldByInterruption;
+          _heldByInterruption = false;
+          await _startPlayingLocked(emitControl: false);
+          if (_inListeningParty && wasHeld) {
+            _emitLocalControl(
+              LocalControlKind.play,
+              isPlayingOverride: true,
+              fromInterruptionHold: true,
+              isAutoResume: true,
+            );
+          }
+        } else {
+          _heldByInterruption = false;
+        }
+    }
+  }
+
+  Future<void> _restoreDuckVolumeLocked() async {
+    _duckSafetyTimer?.cancel();
+    _duckSafetyTimer = null;
+    if (!_duckedForInterruption) return;
+    _duckedForInterruption = false;
+    await _player.setVolume(1.0);
+  }
+
+  Future<void> _pauseForInterruptionLocked({
+    required bool rememberForResume,
+  }) async {
+    if (_disposed) return;
+    final wasPlaying = _player.playing || _wasPlaying;
+    _pausedByInterruption = rememberForResume && wasPlaying;
+    _wasPlaying = false;
+    if (!wasPlaying) return;
+    if (_inListeningParty) {
+      _heldByInterruption = true;
+    }
+    _smartRewind.markPaused();
+    await _player.pause();
+    await _persistCurrentSpotLocked(force: true);
+    _syncOutputs(publishMediaItem: false);
   }
 
   Future<void> _syncActiveBookFromDbLocked(String bookId) async {
@@ -616,6 +872,9 @@ class VellumAudioHandler extends BaseAudioHandler {
   }
 
   Future<void> _startPlayingLocked({bool emitControl = true}) async {
+    final wasHeld = _heldByInterruption;
+    _pausedByInterruption = false;
+    _heldByInterruption = false;
     // just_audio's play() Future stays pending until pause/stop/completion;
     // awaiting it here would deadlock _commandQueue against pause/skip/seek.
     unawaited(
@@ -623,7 +882,11 @@ class VellumAudioHandler extends BaseAudioHandler {
     );
     _syncOutputs(clearError: true);
     if (emitControl) {
-      _emitLocalControl(LocalControlKind.play, isPlayingOverride: true);
+      _emitLocalControl(
+        LocalControlKind.play,
+        isPlayingOverride: true,
+        fromInterruptionHold: wasHeld,
+      );
     }
     await _persistCurrentSpotLocked(force: true);
   }
@@ -631,6 +894,9 @@ class VellumAudioHandler extends BaseAudioHandler {
   @override
   Future<void> pause() => _enqueue(() async {
         if (_disposed) return;
+        _pausedByInterruption = false;
+        _heldByInterruption = false;
+        await _restoreDuckVolumeLocked();
         final wasPlaying = _player.playing || _wasPlaying;
         _wasPlaying = false;
         if (wasPlaying) {
@@ -647,6 +913,9 @@ class VellumAudioHandler extends BaseAudioHandler {
 
   Future<void> _stopLocked() async {
     if (_disposed) return;
+    _pausedByInterruption = false;
+    _heldByInterruption = false;
+    await _restoreDuckVolumeLocked();
     _wasPlaying = false;
     _smartRewind.reset();
     // Persist the current position while source state is still active.
@@ -1223,6 +1492,12 @@ class VellumAudioHandler extends BaseAudioHandler {
     final ch = snap.currentChapter;
     final posMs = snap.positionInChapterMs;
 
+    if (_player.playing) {
+      _setHasMediaForeground(audioServiceActive);
+    } else if (_stopForegroundOnPause) {
+      _setHasMediaForeground(false);
+    }
+
     playbackState.add(
       PlaybackState(
         controls: [
@@ -1271,18 +1546,23 @@ class VellumAudioHandler extends BaseAudioHandler {
     await _commandQueue.catchError((Object _, StackTrace _) {});
     await _persistCurrentSpotLocked(force: true);
     _disposed = true;
+    _duckSafetyTimer?.cancel();
+    _duckSafetyTimer = null;
     await _settingsSub?.cancel();
     await _booksSub?.cancel();
     await _posSub?.cancel();
     await _stateSub?.cancel();
     await _idxSub?.cancel();
     await _durSub?.cancel();
+    await _interruptionSub?.cancel();
+    await _noisySub?.cancel();
     for (final sink in _childrenSinks.values) {
       sink.close();
     }
     _childrenSinks.clear();
     await _player.dispose();
     await _sleepTimerController?.dispose();
+    await _mediaForegroundController.close();
     await _localControlController.close();
     await _snapshotController.close();
   }

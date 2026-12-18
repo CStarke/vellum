@@ -58,6 +58,8 @@ class _VellumAppState extends ConsumerState<VellumApp> {
     final audioHandler = ref.read(audioHandlerProvider);
     final db = ref.read(vellumDatabaseProvider);
     _lifecycleListener = AppLifecycleListener(
+      onResume: () =>
+          unawaited(ref.read(groupListenControllerProvider).onAppResumed()),
       onPause: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
       onHide: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
       onDetach: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
