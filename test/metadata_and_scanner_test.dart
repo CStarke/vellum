@@ -274,6 +274,107 @@ FILE "Dune.mp3" MP3
       expect(recent.playbackState?.globalPositionMs, 42000);
     });
 
+    Future<Directory> writeBook(String folder, String album) async {
+      final dir = Directory(p.join(tempDir.path, folder));
+      await dir.create(recursive: true);
+      await File(p.join(dir.path, '01.mp3')).writeAsBytes(_buildId3v23File([
+        _id3TextFrame('TIT2', 'Chapter 1'),
+        _id3TextFrame('TALB', album),
+        _id3TextFrame('TLEN', '60000'),
+      ]));
+      return dir;
+    }
+
+    test('rescan of an empty-looking root keeps books, progress and bookmarks',
+        () async {
+      final bookDir = await writeBook('Dune', 'Dune');
+      final root = LibraryRoot(id: 'r1', path: tempDir.path, label: 'Books');
+      await db.upsertLibraryRoot(root);
+      final scanner = LibraryScanner(
+        db: db,
+        coverCacheDirPath: p.join(tempDir.path, '.cache'),
+      );
+      expect(await scanner.scanRoot(root, cleanAlbumPrefixes: true), 1);
+
+      final book = (await db.getAllBooksWithDetails()).single;
+      await db.insertBookmark(Bookmark(
+        id: 'bm1',
+        bookId: book.book.id,
+        chapterId: book.chapters.first.id,
+        positionInChapterMs: 5000,
+        globalPositionMs: 5000,
+        note: 'keep me',
+        createdAtMs: 1,
+      ));
+
+      // Simulate an unmounted card / lost media access: folder exists, looks empty.
+      await bookDir.delete(recursive: true);
+      await expectLater(
+        scanner.scanRoot(root, cleanAlbumPrefixes: true),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final kept = await db.getAllBooksWithDetails();
+      expect(kept, hasLength(1));
+      expect(kept.single.bookmarks.single.note, 'keep me');
+    });
+
+    test('rescan still removes a book that is really gone', () async {
+      await writeBook('Dune', 'Dune');
+      final hobbitDir = await writeBook('Hobbit', 'The Hobbit');
+      final root = LibraryRoot(id: 'r1', path: tempDir.path, label: 'Books');
+      await db.upsertLibraryRoot(root);
+      final scanner = LibraryScanner(
+        db: db,
+        coverCacheDirPath: p.join(tempDir.path, '.cache'),
+      );
+      expect(await scanner.scanRoot(root, cleanAlbumPrefixes: true), 2);
+
+      await hobbitDir.delete(recursive: true);
+      expect(await scanner.scanRoot(root, cleanAlbumPrefixes: true), 1);
+      final titles = [
+        for (final b in await db.getAllBooksWithDetails()) b.book.displayTitle,
+      ];
+      expect(titles, ['Dune']);
+    });
+
+    test('books under folders that failed to list are never deleted', () async {
+      final root = LibraryRoot(id: 'r1', path: tempDir.path, label: 'Books');
+      await db.upsertLibraryRoot(root);
+      Book book(String id, String folder) => Book(
+            id: id,
+            rootId: 'r1',
+            rawAlbum: id,
+            displayTitle: id,
+            folderPath: p.join(tempDir.path, folder),
+            totalDurationMs: 1000,
+            formatKind: AudiobookFormat.multiFile,
+            contentHash: id,
+            addedAtMs: 1,
+          );
+      Chapter chapter(String bookId) => Chapter(
+            id: '$bookId-c1',
+            bookId: bookId,
+            indexNum: 0,
+            title: 'Chapter 1',
+            filePath: p.join(tempDir.path, '$bookId.mp3'),
+            startOffsetMs: 0,
+            durationMs: 1000,
+          );
+      await db.upsertScannedBook(book('nested', p.join('Locked', 'Series', 'B1')), [chapter('nested')]);
+      await db.upsertScannedBook(book('locked', 'Locked'), [chapter('locked')]);
+      await db.upsertScannedBook(book('gone', 'Gone'), [chapter('gone')]);
+
+      await db.deleteMissingBooksForRoot(
+        'r1',
+        const {},
+        protectedDirs: {p.join(tempDir.path, 'Locked')},
+      );
+
+      final ids = {for (final b in await db.getAllBooksWithDetails()) b.book.id};
+      expect(ids, {'nested', 'locked'});
+    });
+
     test(
         'parses TXXX narrator, isolates shared-folder covers, and preserves custom overrides across rescans',
         () async {

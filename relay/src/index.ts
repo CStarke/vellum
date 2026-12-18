@@ -14,6 +14,8 @@ interface RoomState {
   chapterIndex?: number | null;
   chapterTitle?: string | null;
   positionInChapterMs?: number | null;
+  /** Chapters in the sender's edition (absent from older clients). */
+  chapterCount?: number | null;
   updatedById?: string;
   updatedByName?: string;
   actionLabel?: string;
@@ -24,12 +26,23 @@ interface ClientMeta {
   clientId: string;
   name: string;
   joinedAt: number;
+  /** Last time any message arrived on this socket (liveness). */
+  lastSeenMs?: number;
+  /** Socket is closing because the member left or timed out. */
   left?: boolean;
+  /** Socket was superseded by a newer connection with the same clientId. */
+  replaced?: boolean;
   online?: boolean;
 }
 
 type PendingOfflineMap = Record<string, { name: string; joinedAt: number; deadlineMs: number }>;
-const RECONNECT_GRACE_MS = 120_000;
+
+/** How long an abruptly closed member stays listed (as reconnecting). */
+const RECONNECT_GRACE_MS = 20_000;
+/** A socket that sends nothing for this long is treated as dead. Clients ping every 10s. */
+const LIVENESS_TIMEOUT_MS = 30_000;
+/** How often the liveness sweep runs while any socket is connected. */
+const SWEEP_INTERVAL_MS = 10_000;
 
 function normalizeRoomCode(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -119,16 +132,41 @@ export class ListenRoom extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
+    const now = Date.now();
+    server.serializeAttachment({
+      clientId: '',
+      name: '',
+      joinedAt: now,
+      lastSeenMs: now,
+    } satisfies ClientMeta);
+    await this.ensureSweepAlarm(now);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  private meta(ws: WebSocket): ClientMeta | null {
+    return (ws.deserializeAttachment() as ClientMeta | null) ?? null;
+  }
+
+  private isLive(meta: ClientMeta | null): meta is ClientMeta {
+    return Boolean(meta?.clientId) && !meta!.left && !meta!.replaced;
   }
 
   private getMembers(except?: WebSocket): ClientMeta[] {
     const seen = new Map<string, ClientMeta>();
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === except) continue;
-      const meta = ws.deserializeAttachment() as ClientMeta | null;
-      if (meta?.clientId && !meta.left) {
-        seen.set(meta.clientId, { ...meta, online: true });
+      const meta = this.meta(ws);
+      if (this.isLive(meta)) {
+        seen.set(meta.clientId, {
+          clientId: meta.clientId,
+          name: meta.name,
+          joinedAt: meta.joinedAt,
+          online: true,
+        });
       }
     }
     return [...seen.values()].sort(
@@ -163,6 +201,7 @@ export class ListenRoom extends DurableObject<Env> {
     const encoded = JSON.stringify(payload);
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === except) continue;
+      if (!this.isLive(this.meta(ws))) continue;
       try {
         ws.send(encoded);
       } catch {
@@ -170,6 +209,67 @@ export class ListenRoom extends DurableObject<Env> {
       }
     }
   }
+
+  private send(ws: WebSocket, payload: unknown): void {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Socket already gone.
+    }
+  }
+
+  private closeQuietly(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  private async getPending(): Promise<PendingOfflineMap> {
+    return (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+  }
+
+  private async putPending(pending: PendingOfflineMap): Promise<void> {
+    if (Object.keys(pending).length === 0) {
+      await this.ctx.storage.delete('pendingOffline');
+    } else {
+      await this.ctx.storage.put('pendingOffline', pending);
+    }
+  }
+
+  /** Deletes all room storage when nobody is connected or within grace. */
+  private async cleanupIfEmpty(pending: PendingOfflineMap, except?: WebSocket): Promise<boolean> {
+    if (this.getMembers(except).length === 0 && Object.keys(pending).length === 0) {
+      await this.ctx.storage.deleteAll();
+      return true;
+    }
+    return false;
+  }
+
+  /** Schedules the next alarm: liveness sweep while sockets exist, or the earliest grace deadline. */
+  private async scheduleAlarm(now: number, pending: PendingOfflineMap): Promise<void> {
+    const candidates: number[] = Object.values(pending).map((p) => p.deadlineMs);
+    if (this.ctx.getWebSockets().length > 0) {
+      candidates.push(now + SWEEP_INTERVAL_MS);
+    }
+    if (candidates.length === 0) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    await this.ctx.storage.setAlarm(Math.max(now + 1, Math.min(...candidates)));
+  }
+
+  private async ensureSweepAlarm(now: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current == null || current > now + SWEEP_INTERVAL_MS) {
+      await this.ctx.storage.setAlarm(now + SWEEP_INTERVAL_MS);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Messages
+  // ---------------------------------------------------------------------------
 
   async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
     if (typeof rawMessage !== 'string') return;
@@ -183,260 +283,333 @@ export class ListenRoom extends DurableObject<Env> {
     const now = Date.now();
     const type = msg.type;
 
+    // Every message proves the socket is alive.
+    const current = this.meta(ws);
+    if (current && !current.left && !current.replaced) {
+      ws.serializeAttachment({ ...current, lastSeenMs: now } satisfies ClientMeta);
+    }
+
     if (type === 'ping') {
-      ws.send(
-        JSON.stringify({
-          type: 'pong',
-          clientTimeMs: msg.clientTimeMs ?? now,
-          serverTimeMs: now,
-        }),
-      );
+      this.send(ws, {
+        type: 'pong',
+        clientTimeMs: msg.clientTimeMs ?? now,
+        serverTimeMs: now,
+      });
+      // Catch-up: if this joined client has missed a state change, resend it.
+      const lastSeq = typeof msg.lastSeq === 'number' ? msg.lastSeq : null;
+      if (lastSeq != null && this.isLive(current)) {
+        const state = (await this.ctx.storage.get<RoomState>('state')) ?? null;
+        if (state && state.seq > lastSeq) {
+          this.send(ws, {
+            type: 'room_state',
+            isHeartbeat: false,
+            catchUp: true,
+            state,
+            serverTimeMs: now,
+          });
+        }
+      }
       return;
     }
 
     if (type === 'join') {
-      const clientId = String(msg.clientId ?? '');
-      const name = String(msg.name ?? 'Listener').trim() || 'Listener';
-      if (!clientId) return;
-
-      const pending =
-        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
-      const graceEntry = pending[clientId];
-      const wasGraceReconnect = Boolean(graceEntry);
-      if (wasGraceReconnect) {
-        delete pending[clientId];
-        if (Object.keys(pending).length === 0) {
-          await this.ctx.storage.delete('pendingOffline');
-        } else {
-          await this.ctx.storage.put('pendingOffline', pending);
-        }
-      }
-
-      ws.serializeAttachment({
-        clientId,
-        name,
-        joinedAt: graceEntry?.joinedAt ?? now,
-      } satisfies ClientMeta);
-
-      let state = (await this.ctx.storage.get<RoomState>('state')) ?? null;
-      const incoming = msg.state as Partial<RoomState> | undefined;
-      if (!state && incoming && typeof incoming.bookTitle === 'string') {
-        state = {
-          seq: 1,
-          bookTitle: incoming.bookTitle,
-          totalDurationMs: Number(incoming.totalDurationMs ?? 0),
-          playing: Boolean(incoming.playing),
-          globalPositionMs: Number(incoming.globalPositionMs ?? 0),
-          speed: Number(incoming.speed ?? 1.0),
-          chapterIndex:
-            incoming.chapterIndex == null ? null : Number(incoming.chapterIndex),
-          chapterTitle: incoming.chapterTitle ?? null,
-          positionInChapterMs:
-            incoming.positionInChapterMs == null
-              ? null
-              : Number(incoming.positionInChapterMs),
-          updatedById: clientId,
-          updatedByName: name,
-          actionLabel: `${name} started room`,
-          serverTimeMs: now,
-        };
-        await this.ctx.storage.put('state', state);
-      }
-
-      const members = this.getRosterWithPending(pending);
-      ws.send(
-        JSON.stringify({
-          type: 'welcome',
-          clientId,
-          memberCount: members.length,
-          members,
-          state,
-          serverTimeMs: now,
-        }),
-      );
-      this.broadcast(
-        {
-          type: 'presence',
-          memberCount: members.length,
-          members,
-          message: wasGraceReconnect ? null : `${name} joined`,
-          serverTimeMs: now,
-        },
-        ws,
-      );
+      await this.handleJoin(ws, msg, now);
       return;
     }
 
     if (type === 'update_state' || type === 'heartbeat') {
-      const meta = (ws.deserializeAttachment() as ClientMeta | null) ?? {
-        clientId: String(msg.clientId ?? ''),
-        name: String(msg.name ?? 'Listener'),
-        joinedAt: now,
-      };
-      const incoming = msg.state as Partial<RoomState> | undefined;
-      if (!incoming || typeof incoming.bookTitle !== 'string') return;
-
-      const prev = (await this.ctx.storage.get<RoomState>('state')) ?? null;
-      const isHeartbeat = type === 'heartbeat';
-      const nextState: RoomState = {
-        seq: (prev?.seq ?? 0) + 1,
-        bookTitle: incoming.bookTitle,
-        totalDurationMs: Number(incoming.totalDurationMs ?? prev?.totalDurationMs ?? 0),
-        playing: Boolean(incoming.playing),
-        globalPositionMs: Number(incoming.globalPositionMs ?? 0),
-        speed: Number(incoming.speed ?? 1.0),
-        chapterIndex:
-          incoming.chapterIndex == null
-            ? (prev?.chapterIndex ?? null)
-            : Number(incoming.chapterIndex),
-        chapterTitle: incoming.chapterTitle ?? prev?.chapterTitle ?? null,
-        positionInChapterMs:
-          incoming.positionInChapterMs == null
-            ? (prev?.positionInChapterMs ?? null)
-            : Number(incoming.positionInChapterMs),
-        updatedById: meta.clientId,
-        updatedByName: meta.name,
-        actionLabel: isHeartbeat
-          ? prev?.actionLabel
-          : String(msg.actionLabel ?? `${meta.name} updated playback`),
-        serverTimeMs: now,
-      };
-      await this.ctx.storage.put('state', nextState);
-
-      this.broadcast(
-        {
-          type: 'room_state',
-          isHeartbeat,
-          state: nextState,
-          serverTimeMs: now,
-        },
-        ws,
-      );
-      ws.send(
-        JSON.stringify({
-          type: 'ack',
-          seq: nextState.seq,
-          serverTimeMs: now,
-        }),
-      );
+      await this.handleStateUpdate(ws, msg, type === 'heartbeat', now);
       return;
     }
 
     if (type === 'leave') {
-      const meta = ws.deserializeAttachment() as ClientMeta | null;
-      if (meta) {
-        ws.serializeAttachment({ ...meta, left: true } satisfies ClientMeta);
-      }
-      ws.close(1000, 'Left room');
-      const pending =
-        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
-      if (meta?.clientId && pending[meta.clientId]) {
-        delete pending[meta.clientId];
-        if (Object.keys(pending).length === 0) {
-          await this.ctx.storage.delete('pendingOffline');
-        } else {
-          await this.ctx.storage.put('pendingOffline', pending);
-        }
-      }
-      const members = this.getRosterWithPending(pending, ws);
-      if (this.getMembers(ws).length === 0 && Object.keys(pending).length === 0) {
-        await this.ctx.storage.deleteAll();
-      } else {
-        this.broadcast(
-          {
-            type: 'presence',
-            memberCount: members.length,
-            members,
-            message: meta ? `${meta.name} left` : 'Listener left',
-            serverTimeMs: now,
-          },
-          ws,
-        );
-      }
+      await this.handleLeave(ws, now);
     }
   }
 
+  private async handleJoin(ws: WebSocket, msg: Record<string, unknown>, now: number): Promise<void> {
+    const clientId = String(msg.clientId ?? '');
+    const name = String(msg.name ?? 'Listener').trim() || 'Listener';
+    if (!clientId) return;
+
+    let state = (await this.ctx.storage.get<RoomState>('state')) ?? null;
+    const incoming = msg.state as Partial<RoomState> | undefined;
+    const canCreate = incoming != null && typeof incoming.bookTitle === 'string';
+
+    if (!state && !canCreate) {
+      // Nobody has started this room (typo, or the party already ended).
+      ws.serializeAttachment({ clientId, name, joinedAt: now, left: true } satisfies ClientMeta);
+      this.send(ws, { type: 'room_not_found', serverTimeMs: now });
+      this.closeQuietly(ws, 4004, 'Room not found');
+      return;
+    }
+
+    const pending = await this.getPending();
+    const graceEntry = pending[clientId];
+    const wasGraceReconnect = Boolean(graceEntry);
+    if (wasGraceReconnect) {
+      delete pending[clientId];
+      await this.putPending(pending);
+    }
+
+    // Evict older sockets for the same client (half-open connections after a
+    // network switch) so they can never linger as ghost members.
+    let previousJoinedAt: number | undefined;
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === ws) continue;
+      const meta = this.meta(other);
+      if (meta?.clientId === clientId && !meta.left && !meta.replaced) {
+        previousJoinedAt = Math.min(previousJoinedAt ?? meta.joinedAt, meta.joinedAt);
+        other.serializeAttachment({ ...meta, replaced: true } satisfies ClientMeta);
+        this.closeQuietly(other, 4001, 'Replaced by a newer connection');
+      }
+    }
+    const wasAlreadyListed = previousJoinedAt != null;
+
+    ws.serializeAttachment({
+      clientId,
+      name,
+      joinedAt: graceEntry?.joinedAt ?? previousJoinedAt ?? now,
+      lastSeenMs: now,
+    } satisfies ClientMeta);
+
+    if (!state && canCreate) {
+      state = {
+        seq: 1,
+        bookTitle: incoming!.bookTitle!,
+        totalDurationMs: Number(incoming!.totalDurationMs ?? 0),
+        playing: Boolean(incoming!.playing),
+        globalPositionMs: Number(incoming!.globalPositionMs ?? 0),
+        speed: Number(incoming!.speed ?? 1.0),
+        chapterIndex:
+          incoming!.chapterIndex == null ? null : Number(incoming!.chapterIndex),
+        chapterTitle: incoming!.chapterTitle ?? null,
+        positionInChapterMs:
+          incoming!.positionInChapterMs == null
+            ? null
+            : Number(incoming!.positionInChapterMs),
+        chapterCount:
+          incoming!.chapterCount == null ? null : Number(incoming!.chapterCount),
+        updatedById: clientId,
+        updatedByName: name,
+        actionLabel: `${name} started room`,
+        serverTimeMs: now,
+      };
+      await this.ctx.storage.put('state', state);
+    }
+
+    const members = this.getRosterWithPending(pending);
+    this.send(ws, {
+      type: 'welcome',
+      clientId,
+      memberCount: members.length,
+      members,
+      state,
+      serverTimeMs: now,
+    });
+    const rejoined = wasGraceReconnect || wasAlreadyListed;
+    this.broadcast(
+      {
+        type: 'presence',
+        memberCount: members.length,
+        members,
+        message: rejoined ? null : `${name} joined`,
+        serverTimeMs: now,
+      },
+      ws,
+    );
+    await this.scheduleAlarm(now, pending);
+  }
+
+  private async handleStateUpdate(
+    ws: WebSocket,
+    msg: Record<string, unknown>,
+    isHeartbeat: boolean,
+    now: number,
+  ): Promise<void> {
+    const meta = this.meta(ws);
+    if (!this.isLive(meta)) return;
+    const incoming = msg.state as Partial<RoomState> | undefined;
+    if (!incoming || typeof incoming.bookTitle !== 'string') return;
+
+    const prev = (await this.ctx.storage.get<RoomState>('state')) ?? null;
+
+    // Heartbeats are only sent while the leader is playing. If the room is
+    // paused, a heartbeat raced a pause from someone else: never let it
+    // un-pause the room.
+    if (isHeartbeat && prev && !prev.playing) {
+      this.send(ws, { type: 'ack', seq: prev.seq, serverTimeMs: now });
+      return;
+    }
+
+    const nextState: RoomState = {
+      seq: (prev?.seq ?? 0) + 1,
+      bookTitle: incoming.bookTitle,
+      totalDurationMs: Number(incoming.totalDurationMs ?? prev?.totalDurationMs ?? 0),
+      playing: Boolean(incoming.playing),
+      globalPositionMs: Number(incoming.globalPositionMs ?? 0),
+      speed: Number(incoming.speed ?? 1.0),
+      chapterIndex:
+        incoming.chapterIndex == null
+          ? (prev?.chapterIndex ?? null)
+          : Number(incoming.chapterIndex),
+      chapterTitle: incoming.chapterTitle ?? prev?.chapterTitle ?? null,
+      positionInChapterMs:
+        incoming.positionInChapterMs == null
+          ? (prev?.positionInChapterMs ?? null)
+          : Number(incoming.positionInChapterMs),
+      // Not inherited from prev: a different member may have another edition.
+      chapterCount:
+        incoming.chapterCount == null ? null : Number(incoming.chapterCount),
+      updatedById: meta.clientId,
+      updatedByName: meta.name,
+      actionLabel: isHeartbeat
+        ? prev?.actionLabel
+        : String(msg.actionLabel ?? `${meta.name} updated playback`),
+      serverTimeMs: now,
+    };
+    await this.ctx.storage.put('state', nextState);
+
+    this.broadcast(
+      {
+        type: 'room_state',
+        isHeartbeat,
+        state: nextState,
+        serverTimeMs: now,
+      },
+      ws,
+    );
+    this.send(ws, { type: 'ack', seq: nextState.seq, serverTimeMs: now });
+  }
+
+  private async handleLeave(ws: WebSocket, now: number): Promise<void> {
+    const meta = this.meta(ws);
+    if (meta) {
+      ws.serializeAttachment({ ...meta, left: true } satisfies ClientMeta);
+    }
+    this.closeQuietly(ws, 1000, 'Left room');
+    const pending = await this.getPending();
+    if (meta?.clientId && pending[meta.clientId]) {
+      delete pending[meta.clientId];
+      await this.putPending(pending);
+    }
+    if (await this.cleanupIfEmpty(pending, ws)) return;
+    const members = this.getRosterWithPending(pending, ws);
+    this.broadcast(
+      {
+        type: 'presence',
+        memberCount: members.length,
+        members,
+        message: meta?.name ? `${meta.name} left` : 'Listener left',
+        serverTimeMs: now,
+      },
+      ws,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Disconnects, grace, and liveness
+  // ---------------------------------------------------------------------------
+
   async webSocketClose(ws: WebSocket): Promise<void> {
-    const meta = ws.deserializeAttachment() as ClientMeta | null;
-    if (!meta?.clientId || meta.left) {
-      const pending =
-        (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
-      if (this.getMembers(ws).length === 0 && Object.keys(pending).length === 0) {
-        await this.ctx.storage.deleteAll();
+    const meta = this.meta(ws);
+    const now = Date.now();
+    const pending = await this.getPending();
+
+    // Left, timed out, replaced, or never joined: already handled elsewhere.
+    if (!this.isLive(meta)) {
+      if (!(await this.cleanupIfEmpty(pending, ws))) {
+        await this.scheduleAlarm(now, pending);
       }
       return;
     }
-    const members = this.getMembers(ws);
+
     // Ignore old socket close when a newer socket with the same clientId is already open.
+    const members = this.getMembers(ws);
     if (members.some((m) => m.clientId === meta.clientId)) {
       return;
     }
-    const now = Date.now();
-    const pending =
-      (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
+
+    // Abrupt close (app killed, network dropped): keep them listed as
+    // reconnecting for a short grace window.
     pending[meta.clientId] = {
       name: meta.name,
       joinedAt: meta.joinedAt,
       deadlineMs: now + RECONNECT_GRACE_MS,
     };
-    await this.ctx.storage.put('pendingOffline', pending);
-    const earliest = Math.min(...Object.values(pending).map((p) => p.deadlineMs));
-    await this.ctx.storage.setAlarm(earliest);
-    const roster = this.getRosterWithPending(pending, ws);
+    await this.putPending(pending);
+    await this.scheduleAlarm(now, pending);
     if (members.length > 0) {
-      this.broadcast({
-        type: 'presence',
-        memberCount: roster.length,
-        members: roster,
-        message: null,
-        serverTimeMs: now,
-      });
-    }
-  }
-
-  async alarm(): Promise<void> {
-    const now = Date.now();
-    const pending =
-      (await this.ctx.storage.get<PendingOfflineMap>('pendingOffline')) ?? {};
-    const expired: Array<{ clientId: string; name: string }> = [];
-    const remaining: PendingOfflineMap = {};
-
-    for (const [id, entry] of Object.entries(pending)) {
-      if (entry.deadlineMs <= now) {
-        expired.push({ clientId: id, name: entry.name });
-      } else {
-        remaining[id] = entry;
-      }
-    }
-
-    const remainingEntries = Object.values(remaining);
-    if (remainingEntries.length === 0) {
-      await this.ctx.storage.delete('pendingOffline');
-    } else {
-      await this.ctx.storage.put('pendingOffline', remaining);
-      const earliest = Math.min(...remainingEntries.map((p) => p.deadlineMs));
-      await this.ctx.storage.setAlarm(earliest);
-    }
-
-    const activeMembers = this.getMembers();
-    if (activeMembers.length === 0 && remainingEntries.length === 0) {
-      await this.ctx.storage.deleteAll();
-      return;
-    }
-
-    const roster = this.getRosterWithPending(remaining);
-    for (const item of expired) {
-      this.broadcast({
-        type: 'presence',
-        memberCount: roster.length,
-        members: roster,
-        message: `${item.name} disconnected`,
-        serverTimeMs: now,
-      });
+      const roster = this.getRosterWithPending(pending, ws);
+      this.broadcast(
+        {
+          type: 'presence',
+          memberCount: roster.length,
+          members: roster,
+          message: null,
+          serverTimeMs: now,
+        },
+        ws,
+      );
     }
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     await this.webSocketClose(ws);
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const pending = await this.getPending();
+    const departed: string[] = [];
+
+    // 1. Liveness sweep: close sockets that have gone silent (half-open
+    //    connections the platform never reported as closed).
+    const timedOut: ClientMeta[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const meta = this.meta(ws);
+      if (!meta || meta.left || meta.replaced) continue;
+      const lastSeen = meta.lastSeenMs ?? meta.joinedAt;
+      if (now - lastSeen > LIVENESS_TIMEOUT_MS) {
+        ws.serializeAttachment({ ...meta, left: true } satisfies ClientMeta);
+        this.closeQuietly(ws, 4008, 'Timed out');
+        if (meta.clientId) timedOut.push(meta);
+      }
+    }
+    const stillLive = new Set(this.getMembers().map((m) => m.clientId));
+    for (const meta of timedOut) {
+      // They already missed 3 pings; skip the grace window entirely.
+      if (!stillLive.has(meta.clientId)) {
+        delete pending[meta.clientId];
+        departed.push(meta.name);
+      }
+    }
+
+    // 2. Expire grace entries for members who never came back.
+    for (const [id, entry] of Object.entries(pending)) {
+      if (entry.deadlineMs <= now) {
+        delete pending[id];
+        if (!stillLive.has(id)) departed.push(entry.name);
+      }
+    }
+    await this.putPending(pending);
+
+    if (await this.cleanupIfEmpty(pending)) return;
+    await this.scheduleAlarm(now, pending);
+
+    if (departed.length > 0) {
+      const roster = this.getRosterWithPending(pending);
+      const message =
+        departed.length === 1
+          ? `${departed[0]} disconnected`
+          : `${departed.join(', ')} disconnected`;
+      this.broadcast({
+        type: 'presence',
+        memberCount: roster.length,
+        members: roster,
+        message,
+        serverTimeMs: now,
+      });
+    }
   }
 }

@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../../core/db/vellum_database.dart';
 import '../../core/models/audiobook.dart';
+import '../../core/utils/debug_log.dart';
 import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
 import 'metadata_parser.dart';
@@ -98,6 +99,7 @@ class LibraryScanner {
         ? const <String, ({String contentHash, String? coverPath})>{}
         : await db.getBookScanIndexForRoot(root.id);
     final discoveredBookIds = <String>{};
+    final failedDirs = <String>{};
     final ok = await _scanDirectory(
       dir,
       root: root,
@@ -105,6 +107,7 @@ class LibraryScanner {
       cleanAlbumPrefixes: cleanAlbumPrefixes,
       existingIndex: existingIndex,
       discoveredBookIds: discoveredBookIds,
+      failedDirs: failedDirs,
       onProgress: onProgress,
     );
     if (!ok) {
@@ -114,7 +117,24 @@ class LibraryScanner {
       );
     }
 
-    await db.deleteMissingBooksForRoot(root.id, discoveredBookIds);
+    // Deleting a book also deletes its progress and bookmarks, so never treat
+    // "found nothing" as "everything was removed": an empty-looking root is far
+    // more likely to be an unmounted card, a disconnected share, or lost media
+    // access than a deliberately emptied library.
+    if (discoveredBookIds.isEmpty && await db.countBooksForRoot(root.id) > 0) {
+      throw FileSystemException(
+        'No audiobooks found, so your existing books, progress and bookmarks '
+        'were kept. Check the folder is available, or remove it from the library',
+        root.path,
+      );
+    }
+
+    // Books inside folders that could not be listed are kept as-is.
+    await db.deleteMissingBooksForRoot(
+      root.id,
+      discoveredBookIds,
+      protectedDirs: failedDirs,
+    );
     await _pruneOrphanedCachedCovers();
     await db.updateLibraryRootScanned(
       root.id,
@@ -272,13 +292,18 @@ class LibraryScanner {
     required Map<String, ({String contentHash, String? coverPath})>
         existingIndex,
     required Set<String> discoveredBookIds,
+    required Set<String> failedDirs,
     void Function(ScanProgress)? onProgress,
   }) async {
     List<FileSystemEntity> entries;
     try {
       entries = await dir.list(followLinks: false).toList();
-    } catch (_) {
-      return !isRootDir;
+    } catch (e) {
+      vlog('scan', 'Could not list ${dir.path}', e);
+      if (isRootDir) return false;
+      // Keep going, but protect every book under this folder from deletion.
+      failedDirs.add(dir.path);
+      return true;
     }
 
     final audioFiles = <File>[];
@@ -311,7 +336,8 @@ class LibraryScanner {
       CueSheetData initialCue;
       try {
         initialCue = await CueParser.parseFile(cueFile.path);
-      } catch (_) {
+      } catch (e) {
+        vlog('scan', 'Skipped unreadable CUE sheet ${cueFile.path}', e);
         continue;
       }
       File? pairedAudio;
@@ -389,6 +415,7 @@ class LibraryScanner {
       discDirs.sort((a, b) => naturalCompare(p.basename(a.path), p.basename(b.path)));
       final discAudioEntries = <(File file, int? disc)>[];
       final discImages = <File>[...imageFiles];
+      var discListingFailed = false;
 
       for (final discDir in discDirs) {
         final discMatch = _discDirRe.firstMatch(p.basename(discDir.path));
@@ -404,10 +431,17 @@ class LibraryScanner {
               }
             }
           }
-        } catch (_) {}
+        } catch (e) {
+          vlog('scan', 'Could not list disc folder ${discDir.path}', e);
+          discListingFailed = true;
+        }
       }
 
-      if (discAudioEntries.isNotEmpty) {
+      if (discListingFailed) {
+        // A partial track list would overwrite the book with missing discs.
+        // Leave the existing book untouched until every disc can be read.
+        failedDirs.add(dir.path);
+      } else if (discAudioEntries.isNotEmpty) {
         final discBookId = _stableId('${root.id}|dir|${dir.path}');
         final discHash = await _computeContentHash(
           [
@@ -627,6 +661,7 @@ class LibraryScanner {
         cleanAlbumPrefixes: cleanAlbumPrefixes,
         existingIndex: existingIndex,
         discoveredBookIds: discoveredBookIds,
+        failedDirs: failedDirs,
         onProgress: onProgress,
       );
     }

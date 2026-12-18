@@ -7,6 +7,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../../core/models/audiobook.dart';
+import '../../core/utils/debug_log.dart';
 import '../../core/utils/time_format.dart';
 import '../player/book_timeline.dart';
 import '../player/vellum_audio_handler.dart';
@@ -115,19 +116,21 @@ class GroupListenController extends ChangeNotifier {
     this.pongTimeout = const Duration(seconds: 18),
     this.pausedIdleSleepTimeout = const Duration(hours: 2),
     this.resumeVerifyTimeout = const Duration(seconds: 3),
+    this.welcomeTimeout = const Duration(seconds: 10),
   })  : _handler = audioHandler,
         _channelFactory = channelFactory ?? _defaultChannelFactory,
         _keepaliveBridge = keepaliveBridge ?? MethodChannelPartyKeepaliveBridge(),
         _nowEpochMs =
             nowEpochMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     _localEventSub = _handler.localControlEvents.listen(_onLocalControlEvent);
-    _mediaForegroundSub = _handler.mediaForegroundStream.listen(
-      (_) => _syncKeepaliveBridge(),
-    );
     _keepaliveBridge.setCallbacks(
       onNetworkChanged: () => unawaited(onNetworkChanged()),
-      onLeaveRequested: () => unawaited(leaveRoom()),
     );
+    // Swiping Vellum away from Recents counts as closing the app: tell the
+    // room we left so everyone else sees it immediately.
+    _handler.setBeforeTaskRemoved(() async {
+      if (_state.isInRoom) await leaveRoom(awaitClose: true);
+    });
   }
 
   final VellumAudioHandler _handler;
@@ -140,6 +143,7 @@ class GroupListenController extends ChangeNotifier {
   final Duration pongTimeout;
   final Duration pausedIdleSleepTimeout;
   final Duration resumeVerifyTimeout;
+  final Duration welcomeTimeout;
 
   final StreamController<GroupListenState> _stateController =
       StreamController<GroupListenState>.broadcast();
@@ -151,10 +155,20 @@ class GroupListenController extends ChangeNotifier {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _socketSub;
   StreamSubscription<LocalPlaybackControlEvent>? _localEventSub;
-  StreamSubscription<bool>? _mediaForegroundSub;
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
   Timer? _resumeVerifyTimer;
+  Timer? _welcomeTimer;
+
+  /// Serializes incoming socket messages so async handlers never interleave.
+  Future<void> _messageQueue = Future.value();
+
+  /// True once this room session has received a welcome, so later welcomes
+  /// are reported as reconnects.
+  bool _hasBeenWelcomed = false;
+
+  /// Room book (title|duration) last tried by [_tryAutoMatchAndSync].
+  String? _lastAutoMatchKey;
 
   int _clockOffsetMs = 0;
   int _reconnectAttempts = 0;
@@ -179,20 +193,14 @@ class GroupListenController extends ChangeNotifier {
   void _syncKeepaliveBridge() {
     if (_disposed) return;
     final active = _state.isInRoom && !_pausedIdleSleeping;
-    final needsFallback = active && !_handler.hasMediaForeground;
-    unawaited(
-      _keepaliveBridge.syncState(
-        active: active,
-        roomCode: _state.roomCode,
-        needsFallbackService: needsFallback,
-      ),
-    );
+    unawaited(_keepaliveBridge.syncState(active: active));
   }
 
   void _markRoomActivity() {
     _lastRoomActivityMs = _nowEpochMs();
     if (_pausedIdleSleeping) {
       _pausedIdleSleeping = false;
+      vlog('party', 'Waking from paused idle sleep');
       unawaited(_handler.setPartyPausedIdleSleep(false));
       _syncKeepaliveBridge();
     }
@@ -201,7 +209,6 @@ class GroupListenController extends ChangeNotifier {
   void _updateState(GroupListenState next) {
     if (_disposed) return;
     final wasInRoom = _state.isInRoom;
-    final prevRoomCode = _state.roomCode;
     _state = next;
     if (wasInRoom != next.isInRoom) {
       if (!next.isInRoom) {
@@ -211,8 +218,6 @@ class GroupListenController extends ChangeNotifier {
         _lastRoomActivityMs = _nowEpochMs();
       }
       unawaited(_handler.setListeningPartyActive(next.isInRoom));
-      _syncKeepaliveBridge();
-    } else if (prevRoomCode != next.roomCode && next.isInRoom) {
       _syncKeepaliveBridge();
     }
     if (!_stateController.isClosed) {
@@ -244,19 +249,9 @@ class GroupListenController extends ChangeNotifier {
 
     await leaveRoom();
     _manualLeave = false;
+    _hasBeenWelcomed = false;
     final clientId = _newClientId();
-    _pendingInitialHostState = RoomPlaybackState(
-      seq: 1,
-      bookTitle: book.book.displayTitle,
-      totalDurationMs: snap.totalDurationMs,
-      playing: snap.isPlaying,
-      globalPositionMs: snap.globalPositionMs,
-      speed: snap.playbackSpeed,
-      chapterIndex: snap.currentChapterIndex,
-      chapterTitle: snap.currentChapter?.title,
-      positionInChapterMs: snap.positionInChapterMs,
-      serverTimeMs: _nowEpochMs(),
-    );
+    _pendingInitialHostState = _initialStateFromSnapshot(snap);
 
     _updateState(
       GroupListenState(
@@ -296,6 +291,7 @@ class GroupListenController extends ChangeNotifier {
 
     await leaveRoom();
     _manualLeave = false;
+    _hasBeenWelcomed = false;
     _pendingInitialHostState = null;
 
     _updateState(
@@ -310,14 +306,22 @@ class GroupListenController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> leaveRoom() async {
-    final wasConnected =
-        _channel != null && _state.status == GroupListenStatus.connected;
+  /// Leaves the room: tells the relay (so everyone else sees it immediately),
+  /// closes the socket, and resets to idle.
+  ///
+  /// Local state resets synchronously. With [awaitClose], the returned future
+  /// also waits (bounded) for the socket to flush the leave and close, which
+  /// matters when the app is about to be killed.
+  Future<void> leaveRoom({String? errorMessage, bool awaitClose = false}) async {
+    final hadSocket = _channel != null;
+    if (_state.isInRoom) vlog('party', 'Leaving room ${_state.roomCode}');
     _manualLeave = true;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _resumeVerifyTimer?.cancel();
     _resumeVerifyTimer = null;
+    _welcomeTimer?.cancel();
+    _welcomeTimer = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _connectGeneration++;
@@ -327,12 +331,19 @@ class GroupListenController extends ChangeNotifier {
     _reconnectAttempts = 0;
     _lastAcceptedSeq = 0;
     _lastServerActivityMs = 0;
+    _hasBeenWelcomed = false;
+    _lastAutoMatchKey = null;
 
-    if (wasConnected) {
+    if (hadSocket) {
       _sendJson({'type': 'leave'});
     }
-    _updateState(const GroupListenState());
-    unawaited(_closeSocket());
+    _updateState(GroupListenState(errorMessage: errorMessage));
+    final closing = _closeSocket();
+    if (awaitClose) {
+      await closing;
+    } else {
+      unawaited(closing);
+    }
   }
 
   Future<void> selectMatchedBook(
@@ -344,9 +355,7 @@ class GroupListenController extends ChangeNotifier {
 
     final currentId = _handler.currentSnapshot.book?.book.id;
     if (currentId != book.book.id) {
-      await _handler.runRemoteSync(
-        () => _handler.openBook(book, autoPlay: false),
-      );
+      await _handler.openBook(book, autoPlay: false, fromRemoteSync: true);
     }
 
     final roomState = _state.roomState;
@@ -376,6 +385,11 @@ class GroupListenController extends ChangeNotifier {
     _isConnecting = true;
     _resumeVerifyTimer?.cancel();
     _resumeVerifyTimer = null;
+    _welcomeTimer?.cancel();
+    _welcomeTimer = null;
+    if (_state.status == GroupListenStatus.connected) {
+      _updateState(_state.copyWith(status: GroupListenStatus.reconnecting));
+    }
     if (_socketSub != null || _channel != null) {
       await _closeSocket();
       if (_disposed || _manualLeave || gen != _connectGeneration) {
@@ -398,15 +412,30 @@ class GroupListenController extends ChangeNotifier {
       }
 
       _isConnecting = false;
-      _reconnectAttempts = 0;
+      // Backoff resets on welcome, not here: a relay that accepts sockets and
+      // then drops them must not cause a tight reconnect loop.
       _lastServerActivityMs = _nowEpochMs();
       _socketSub = channel.stream.listen(
-        _onSocketMessage,
-        onError: (_) {
-          if (gen == _connectGeneration) _scheduleReconnect();
+        (raw) {
+          if (gen != _connectGeneration) return;
+          // Any traffic proves liveness, even before the queued handler runs.
+          _lastServerActivityMs = _nowEpochMs();
+          _messageQueue = _messageQueue
+              .then((_) => gen == _connectGeneration ? _onSocketMessage(raw) : null)
+              .catchError((Object e, StackTrace _) {
+            vlog('party', 'Handling relay message failed', e);
+          });
+        },
+        onError: (Object e) {
+          if (gen != _connectGeneration) return;
+          _scheduleReconnect();
+          vlog('party', 'Socket error', e);
         },
         onDone: () {
-          if (gen == _connectGeneration) _scheduleReconnect();
+          if (gen != _connectGeneration) return;
+          final closedChannel = channel;
+          _scheduleReconnect();
+          vlog('party', 'Socket closed by relay (${_describeClose(closedChannel)})');
         },
       );
 
@@ -415,33 +444,13 @@ class GroupListenController extends ChangeNotifier {
       Map<String, dynamic>? joinState;
       if (_pendingInitialHostState != null) {
         if (snap.book != null && snap.book!.book.id == _state.matchedBookId) {
-          _pendingInitialHostState = RoomPlaybackState(
-            seq: 1,
-            bookTitle: snap.book!.book.displayTitle,
-            totalDurationMs: snap.totalDurationMs,
-            playing: snap.isPlaying,
-            globalPositionMs: snap.globalPositionMs,
-            speed: snap.playbackSpeed,
-            chapterIndex: snap.currentChapterIndex,
-            chapterTitle: snap.currentChapter?.title,
-            positionInChapterMs: snap.positionInChapterMs,
-            serverTimeMs: _nowEpochMs(),
-          );
+          _pendingInitialHostState = _initialStateFromSnapshot(snap);
         }
         joinState = _pendingInitialHostState!.toPayload();
       } else if (_state.roomState != null &&
           snap.book != null &&
           snap.book!.book.id == _state.matchedBookId) {
-        joinState = {
-          'bookTitle': snap.book!.book.displayTitle,
-          'totalDurationMs': snap.totalDurationMs,
-          'playing': snap.isPlaying,
-          'globalPositionMs': snap.globalPositionMs,
-          'speed': snap.playbackSpeed,
-          'chapterIndex': snap.currentChapterIndex,
-          'chapterTitle': snap.currentChapter?.title,
-          'positionInChapterMs': snap.positionInChapterMs,
-        };
+        joinState = _statePayloadFromSnapshot(snap);
       }
       _sendJson({'type': 'ping', 'clientTimeMs': _nowEpochMs()});
       _sendJson({
@@ -451,6 +460,17 @@ class GroupListenController extends ChangeNotifier {
         'state': ?joinState,
       });
       _startHeartbeatTimer();
+      // The pong watchdog only runs once connected; guard the handshake too.
+      _welcomeTimer?.cancel();
+      _welcomeTimer = Timer(welcomeTimeout, () {
+        _welcomeTimer = null;
+        if (gen == _connectGeneration &&
+            !_manualLeave &&
+            _state.status != GroupListenStatus.connected) {
+          vlog('party', 'No welcome within ${welcomeTimeout.inSeconds}s');
+          _scheduleReconnect();
+        }
+      });
     } catch (e) {
       if (_disposed ||
           _manualLeave ||
@@ -460,6 +480,7 @@ class GroupListenController extends ChangeNotifier {
         return;
       }
       _isConnecting = false;
+      vlog('party', 'Connect failed (attempt ${_reconnectAttempts + 1})', e);
       final showError = _state.roomState == null || _reconnectAttempts >= 2;
       if (showError) {
         _updateState(
@@ -472,6 +493,14 @@ class GroupListenController extends ChangeNotifier {
         );
       }
       _scheduleReconnect();
+    }
+  }
+
+  static String _describeClose(WebSocketChannel? channel) {
+    try {
+      return 'code ${channel?.closeCode}, ${channel?.closeReason ?? 'no reason'}';
+    } catch (_) {
+      return 'close code unavailable';
     }
   }
 
@@ -504,12 +533,15 @@ class GroupListenController extends ChangeNotifier {
     _heartbeatTimer?.cancel();
     _resumeVerifyTimer?.cancel();
     _resumeVerifyTimer = null;
+    _welcomeTimer?.cancel();
+    _welcomeTimer = null;
     _connectGeneration++;
     _isConnecting = false;
     unawaited(_closeSocket());
     if (_reconnectTimer?.isActive == true) return;
     _reconnectAttempts++;
     final delaySec = math.min(8, 1 << math.min(3, _reconnectAttempts - 1));
+    vlog('party', 'Reconnecting in ${delaySec}s (attempt $_reconnectAttempts)');
     _updateState(
       _state.copyWith(
         status: GroupListenStatus.reconnecting,
@@ -531,52 +563,75 @@ class GroupListenController extends ChangeNotifier {
     });
   }
 
+  /// Called by Android when the default network changes (Wi-Fi <-> cellular,
+  /// validation flips) and once when the callback is first registered.
+  ///
+  /// A healthy socket is never torn down here: it is verified with a ping and
+  /// only replaced if the relay stays silent.
   Future<void> onNetworkChanged() async {
     if (_disposed || _manualLeave || !_state.isInRoom || _pausedIdleSleeping) {
       return;
     }
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    _reconnectAttempts = 0;
-    await _connectSocket();
+    vlog('party', 'Network changed; verifying connection');
+    await _verifyOrReconnect();
   }
 
   Future<void> onAppResumed() async {
     if (_disposed || _manualLeave || !_state.isInRoom) return;
-    if (_pausedIdleSleeping) {
-      _markRoomActivity();
-      _reconnectTimer?.cancel();
-      _reconnectTimer = null;
-      _reconnectAttempts = 0;
-      await _connectSocket();
-      return;
-    }
+    final wasSleeping = _pausedIdleSleeping;
     _markRoomActivity();
-    if (_isConnecting) return;
-    if (_state.status == GroupListenStatus.reconnecting || _channel == null) {
-      _reconnectTimer?.cancel();
-      _reconnectTimer = null;
-      _reconnectAttempts = 0;
-      await _connectSocket();
+    if (wasSleeping) {
+      _reconnectNow();
       return;
     }
-    if (_state.status == GroupListenStatus.connected) {
-      final baselineActivityMs = _lastServerActivityMs;
-      _sendJson({'type': 'ping', 'clientTimeMs': _nowEpochMs()});
-      _resumeVerifyTimer?.cancel();
-      _resumeVerifyTimer = Timer(resumeVerifyTimeout, () {
-        _resumeVerifyTimer = null;
-        if (_disposed ||
-            _manualLeave ||
-            _isConnecting ||
-            _state.status != GroupListenStatus.connected) {
-          return;
-        }
-        if (_lastServerActivityMs == baselineActivityMs) {
-          _scheduleReconnect(clearError: true);
-        }
-      });
+    await _verifyOrReconnect();
+  }
+
+  Future<void> _verifyOrReconnect() async {
+    if (_isConnecting) return;
+    if (_state.status == GroupListenStatus.connected && _channel != null) {
+      _verifyConnection();
+      return;
     }
+    _reconnectNow();
+  }
+
+  void _reconnectNow() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempts = 0;
+    unawaited(_connectSocket());
+  }
+
+  /// Pings the relay and reconnects if nothing comes back within
+  /// [resumeVerifyTimeout].
+  void _verifyConnection() {
+    final baselineActivityMs = _lastServerActivityMs;
+    _sendPing();
+    _resumeVerifyTimer?.cancel();
+    _resumeVerifyTimer = Timer(resumeVerifyTimeout, () {
+      _resumeVerifyTimer = null;
+      if (_disposed ||
+          _manualLeave ||
+          _isConnecting ||
+          _state.status != GroupListenStatus.connected) {
+        return;
+      }
+      if (_lastServerActivityMs == baselineActivityMs) {
+        vlog('party', 'Relay did not answer verify ping; reconnecting');
+        _scheduleReconnect(clearError: true);
+      }
+    });
+  }
+
+  /// Pings carry the last room `seq` we applied so the relay can resend any
+  /// state change we missed (e.g. a dropped "resume" while backgrounded).
+  void _sendPing() {
+    _sendJson({
+      'type': 'ping',
+      'clientTimeMs': _nowEpochMs(),
+      if (_state.status == GroupListenStatus.connected) 'lastSeq': _lastAcceptedSeq,
+    });
   }
 
   void _sendKeepaliveOrHeartbeat() {
@@ -591,6 +646,7 @@ class GroupListenController extends ChangeNotifier {
         _nowEpochMs() - _lastRoomActivityMs >=
             pausedIdleSleepTimeout.inMilliseconds) {
       _pausedIdleSleeping = true;
+      vlog('party', 'Paused for ${pausedIdleSleepTimeout.inMinutes} min; releasing locks');
       unawaited(_handler.setPartyPausedIdleSleep(true));
       _syncKeepaliveBridge();
       return;
@@ -603,9 +659,17 @@ class GroupListenController extends ChangeNotifier {
     final now = _nowEpochMs();
     if (_lastServerActivityMs > 0 &&
         now - _lastServerActivityMs > pongTimeout.inMilliseconds) {
+      vlog(
+        'party',
+        'Relay silent for ${(now - _lastServerActivityMs) ~/ 1000}s; reconnecting',
+      );
       _scheduleReconnect(clearError: true);
       return;
     }
+
+    // Always ping: it keeps the relay's liveness check happy, refreshes the
+    // clock offset, and triggers catch-up if we missed a state change.
+    _sendPing();
 
     final matchedId = _state.matchedBookId;
     String? leaderId;
@@ -625,26 +689,24 @@ class GroupListenController extends ChangeNotifier {
         'type': 'heartbeat',
         'clientId': _state.clientId,
         'name': readSettings().listenerName,
-        'state': {
-          'bookTitle': snap.book!.book.displayTitle,
-          'totalDurationMs': snap.totalDurationMs,
-          'playing': true,
-          'globalPositionMs': snap.globalPositionMs,
-          'speed': snap.playbackSpeed,
-          'chapterIndex': snap.currentChapterIndex,
-          'chapterTitle': snap.currentChapter?.title,
-          'positionInChapterMs': snap.positionInChapterMs,
-        },
+        'state': _statePayloadFromSnapshot(snap, playing: true),
       });
-      return;
     }
-    _sendJson({'type': 'ping', 'clientTimeMs': now});
   }
 
   void _onLocalControlEvent(LocalPlaybackControlEvent event) {
     if (_disposed || !_state.isInRoom) return;
     _markRoomActivity();
-    if (_state.status != GroupListenStatus.connected) return;
+    if (_state.status != GroupListenStatus.connected) {
+      // The party is the source of truth: offline changes are not sent, and
+      // reconnecting moves this listener back to wherever the party is.
+      _updateState(
+        _state.copyWith(
+          activityMessage: "Offline — you'll rejoin the party when reconnected",
+        ),
+      );
+      return;
+    }
     final matchedId = _state.matchedBookId;
     final snap = _handler.currentSnapshot;
     if (matchedId == null || snap.book?.book.id != matchedId) return;
@@ -686,6 +748,7 @@ class GroupListenController extends ChangeNotifier {
       'chapterTitle': event.chapterTitle ?? snap.currentChapter?.title,
       'positionInChapterMs':
           event.positionInChapterMs ?? snap.positionInChapterMs,
+      'chapterCount': ?snap.book?.chapters.length,
     };
 
     _sendJson({
@@ -699,7 +762,7 @@ class GroupListenController extends ChangeNotifier {
   }
 
   Future<void> _onSocketMessage(dynamic raw) async {
-    if (_disposed || raw is! String) return;
+    if (_disposed || _manualLeave || raw is! String) return;
     final Map<String, dynamic> msg;
     try {
       msg = (jsonDecode(raw) as Map).cast<String, dynamic>();
@@ -707,11 +770,18 @@ class GroupListenController extends ChangeNotifier {
       return;
     }
 
-    _lastServerActivityMs = _nowEpochMs();
     _resumeVerifyTimer?.cancel();
     _resumeVerifyTimer = null;
 
     switch (msg['type'] as String?) {
+      case 'room_not_found':
+        final code = _state.roomCode ?? 'that room';
+        vlog('party', 'Relay says room $code was not found');
+        await leaveRoom(
+          errorMessage:
+              "Room $code doesn't exist or the party has ended. Check the code or ask for a new link.",
+        );
+        return;
       case 'pong':
         final clientTime = (msg['clientTimeMs'] as num?)?.toInt();
         final serverTime = (msg['serverTimeMs'] as num?)?.toInt();
@@ -726,7 +796,14 @@ class GroupListenController extends ChangeNotifier {
           _lastAcceptedSeq = ackSeq;
         }
       case 'welcome':
+        _welcomeTimer?.cancel();
+        _welcomeTimer = null;
+        _reconnectAttempts = 0;
         _pendingInitialHostState = null;
+        final isReconnect = _hasBeenWelcomed;
+        _hasBeenWelcomed = true;
+        vlog('party', isReconnect ? 'Reconnected' : 'Joined room ${_state.roomCode}');
+        _lastAutoMatchKey = null;
         final members = _parseMembers(msg['members']);
         final rawState = msg['state'] as Map<String, dynamic>?;
         final roomState =
@@ -740,14 +817,17 @@ class GroupListenController extends ChangeNotifier {
             status: GroupListenStatus.connected,
             members: members,
             roomState: roomState,
-            activityMessage: roomState?.actionLabel ?? 'Connected to room',
+            activityMessage: isReconnect
+                ? 'Reconnected — synced to the party'
+                : (roomState?.actionLabel ?? 'Connected to room'),
             clearError: true,
           ),
         );
+        // The party is the source of truth: always move this listener to
+        // where the room is, even if they were the last to update it.
         if (roomState != null && _state.matchedBookId == null) {
           await _tryAutoMatchAndSync(roomState);
-        } else if (roomState != null &&
-            roomState.updatedById != _state.clientId) {
+        } else if (roomState != null) {
           await _applyRemoteState(roomState, isHeartbeat: false);
         }
       case 'presence':
@@ -811,7 +891,16 @@ class GroupListenController extends ChangeNotifier {
     ];
   }
 
+  /// Auto-matches the room's book against the local library.
+  ///
+  /// Loading the library is expensive (every chapter and bookmark), and
+  /// heartbeats arrive every 10s, so each distinct room book is tried once per
+  /// connection. A new welcome (reconnect) or a different room book retries;
+  /// the user can always pick a book manually.
   Future<void> _tryAutoMatchAndSync(RoomPlaybackState roomState) async {
+    final key = '${roomState.bookTitle}|${roomState.totalDurationMs}';
+    if (key == _lastAutoMatchKey) return;
+    _lastAutoMatchKey = key;
     final books = await loadLibraryBooks();
     if (_disposed || !_state.isInRoom) return;
     final candidates = matchLocalBooks(
@@ -836,16 +925,7 @@ class GroupListenController extends ChangeNotifier {
       'clientId': _state.clientId,
       'name': name,
       'actionLabel': label,
-      'state': {
-        'bookTitle': snap.book!.book.displayTitle,
-        'totalDurationMs': snap.totalDurationMs,
-        'playing': true,
-        'globalPositionMs': snap.globalPositionMs,
-        'speed': snap.playbackSpeed,
-        'chapterIndex': snap.currentChapterIndex,
-        'chapterTitle': snap.currentChapter?.title,
-        'positionInChapterMs': snap.positionInChapterMs,
-      },
+      'state': _statePayloadFromSnapshot(snap, playing: true),
     });
     _updateState(_state.copyWith(activityMessage: label, clearError: true));
   }
@@ -870,8 +950,10 @@ class GroupListenController extends ChangeNotifier {
         }
       }
       if (targetBook == null || _disposed) return;
-      await _handler.runRemoteSync(
-        () => _handler.openBook(targetBook!, autoPlay: false),
+      await _handler.openBook(
+        targetBook,
+        autoPlay: false,
+        fromRemoteSync: true,
       );
       snap = _handler.currentSnapshot;
     }
@@ -909,10 +991,48 @@ class GroupListenController extends ChangeNotifier {
     );
   }
 
+  /// Room-state payload describing this listener's current playback. The
+  /// snapshot must have a book.
+  Map<String, dynamic> _statePayloadFromSnapshot(
+    ActivePlaybackSnapshot snap, {
+    bool? playing,
+  }) {
+    final book = snap.book!;
+    return {
+      'bookTitle': book.book.displayTitle,
+      'totalDurationMs': snap.totalDurationMs,
+      'playing': playing ?? snap.isPlaying,
+      'globalPositionMs': snap.globalPositionMs,
+      'speed': snap.playbackSpeed,
+      'chapterIndex': snap.currentChapterIndex,
+      'chapterTitle': snap.currentChapter?.title,
+      'positionInChapterMs': snap.positionInChapterMs,
+      'chapterCount': book.chapters.length,
+    };
+  }
+
+  /// The state a host proposes when creating a room (seq 1).
+  RoomPlaybackState _initialStateFromSnapshot(ActivePlaybackSnapshot snap) {
+    return RoomPlaybackState(
+      seq: 1,
+      bookTitle: snap.book!.book.displayTitle,
+      totalDurationMs: snap.totalDurationMs,
+      playing: snap.isPlaying,
+      globalPositionMs: snap.globalPositionMs,
+      speed: snap.playbackSpeed,
+      chapterIndex: snap.currentChapterIndex,
+      chapterTitle: snap.currentChapter?.title,
+      positionInChapterMs: snap.positionInChapterMs,
+      chapterCount: snap.book!.chapters.length,
+      serverTimeMs: _nowEpochMs(),
+    );
+  }
+
   void _sendJson(Map<String, dynamic> payload) {
     try {
       _channel?.sink.add(jsonEncode(payload));
-    } catch (_) {
+    } catch (e) {
+      vlog('party', 'Sending ${payload['type']} failed', e);
       if (!_manualLeave && _state.status == GroupListenStatus.connected) {
         _scheduleReconnect();
       }
@@ -922,20 +1042,17 @@ class GroupListenController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _keepaliveBridge.syncState(
-      active: false,
-      roomCode: null,
-      needsFallbackService: false,
-    );
+    _keepaliveBridge.syncState(active: false);
     _keepaliveBridge.dispose();
     if (_state.isInRoom) {
       unawaited(_handler.setListeningPartyActive(false));
     }
+    _handler.setBeforeTaskRemoved(null);
     _reconnectTimer?.cancel();
     _resumeVerifyTimer?.cancel();
+    _welcomeTimer?.cancel();
     _heartbeatTimer?.cancel();
     unawaited(_localEventSub?.cancel());
-    unawaited(_mediaForegroundSub?.cancel());
     unawaited(_closeSocket());
     unawaited(_stateController.close());
     super.dispose();

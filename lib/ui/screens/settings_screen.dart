@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
+import '../../core/utils/debug_log.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/skip_arrow_icon.dart';
@@ -224,6 +226,38 @@ class SettingsScreen extends ConsumerWidget {
                         groupRelayUrl: url,
                         clearGroupRelayUrl: url.trim().isEmpty,
                       )),
+            ),
+          ),
+          const SizedBox(height: 24),
+          const _SectionHeader('TROUBLESHOOTING'),
+          _SettingsCard(
+            padding: EdgeInsets.zero,
+            child: ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(16, 6, 12, 6),
+              leading: const Icon(Icons.bug_report_outlined),
+              title: const Text('Copy debug log'),
+              subtitle: const Text(
+                'Recent connection, scan and playback events. Stays on this device until you paste it somewhere.',
+                style: TextStyle(
+                  color: VellumPalette.textSecondary,
+                  fontSize: 12,
+                  height: 1.35,
+                ),
+              ),
+              onTap: () async {
+                final log = DebugLog.instance.export();
+                await Clipboard.setData(ClipboardData(text: log));
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      log.isEmpty
+                          ? 'Debug log is empty'
+                          : 'Copied ${DebugLog.instance.entries.length} log entries',
+                    ),
+                  ),
+                );
+              },
             ),
           ),
         ],

@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../../core/utils/debug_log.dart';
+
 enum SleepTimerMode { off, countdown, endOfChapter }
 
 class SleepTimerState {
@@ -169,7 +171,9 @@ class SleepTimerController {
 
   void _triggerExpire() {
     cancel();
-    unawaited(onExpire().catchError((Object _, StackTrace _) {}));
+    unawaited(onExpire().catchError((Object e, StackTrace _) {
+      vlog('sleep', 'Sleep timer expiry action failed', e);
+    }));
   }
 
   void _setState(SleepTimerState next) {

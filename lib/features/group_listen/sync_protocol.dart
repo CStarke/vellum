@@ -35,6 +35,7 @@ class RoomPlaybackState {
     this.chapterIndex,
     this.chapterTitle,
     this.positionInChapterMs,
+    this.chapterCount,
     this.updatedById,
     this.updatedByName,
     this.actionLabel,
@@ -50,6 +51,9 @@ class RoomPlaybackState {
   final int? chapterIndex;
   final String? chapterTitle;
   final int? positionInChapterMs;
+
+  /// Number of chapters in the sender's edition (null from older clients).
+  final int? chapterCount;
   final String? updatedById;
   final String? updatedByName;
   final String? actionLabel;
@@ -63,20 +67,24 @@ class RoomPlaybackState {
         'chapterIndex': chapterIndex,
         'chapterTitle': chapterTitle,
         'positionInChapterMs': positionInChapterMs,
+        'chapterCount': ?chapterCount,
       };
 
   factory RoomPlaybackState.fromMap(Map<String, dynamic> map) {
     return RoomPlaybackState(
-      seq: (map['seq'] as int?) ?? 0,
+      // `num` casts: the relay is JavaScript, so any number may arrive as a
+      // double; `as int?` would throw on e.g. 1500.0.
+      seq: (map['seq'] as num?)?.toInt() ?? 0,
       bookTitle: (map['bookTitle'] as String?) ?? '',
-      totalDurationMs: (map['totalDurationMs'] as int?) ?? 0,
+      totalDurationMs: (map['totalDurationMs'] as num?)?.toInt() ?? 0,
       playing: map['playing'] == true,
-      globalPositionMs: (map['globalPositionMs'] as int?) ?? 0,
+      globalPositionMs: (map['globalPositionMs'] as num?)?.toInt() ?? 0,
       speed: normalizePlaybackSpeed((map['speed'] as num?)?.toDouble() ?? 1.0),
-      serverTimeMs: (map['serverTimeMs'] as int?) ?? 0,
+      serverTimeMs: (map['serverTimeMs'] as num?)?.toInt() ?? 0,
       chapterIndex: (map['chapterIndex'] as num?)?.toInt(),
       chapterTitle: map['chapterTitle'] as String?,
       positionInChapterMs: (map['positionInChapterMs'] as num?)?.toInt(),
+      chapterCount: (map['chapterCount'] as num?)?.toInt(),
       updatedById: map['updatedById'] as String?,
       updatedByName: map['updatedByName'] as String?,
       actionLabel: map['actionLabel'] as String?,
@@ -241,6 +249,9 @@ int? _extractChapterNumber(String raw) {
 /// Resolves which local chapter in [chapters] corresponds to [remoteChapterIndex]
 /// and [remoteChapterTitle] across differing formats (e.g., single-file `.m4b`
 /// vs multi-file `.mp3`).
+///
+/// Falls back to the same chapter index when no title or number matches; use
+/// [matchChapterIndexByContent] to tell the two apart.
 int matchChapterIndex(
   List<Chapter> chapters, {
   int? remoteChapterIndex,
@@ -250,8 +261,29 @@ int matchChapterIndex(
 }) {
   if (chapters.isEmpty) return 0;
   final fallbackIdx = (remoteChapterIndex ?? 0).clamp(0, chapters.length - 1);
+  return matchChapterIndexByContent(
+        chapters,
+        remoteChapterIndex: remoteChapterIndex,
+        remoteChapterTitle: remoteChapterTitle,
+        bookTitle: bookTitle,
+        rawAlbum: rawAlbum,
+      ) ??
+      fallbackIdx;
+}
+
+/// Like [matchChapterIndex], but returns null when the chapter could only be
+/// guessed by index (no title text or chapter number matched).
+int? matchChapterIndexByContent(
+  List<Chapter> chapters, {
+  int? remoteChapterIndex,
+  String? remoteChapterTitle,
+  String bookTitle = '',
+  String rawAlbum = '',
+}) {
+  if (chapters.isEmpty) return null;
+  final fallbackIdx = (remoteChapterIndex ?? 0).clamp(0, chapters.length - 1);
   final rawRemote = remoteChapterTitle?.trim() ?? '';
-  if (rawRemote.isEmpty) return fallbackIdx;
+  if (rawRemote.isEmpty) return null;
 
   final remoteNorm = _normalizeChapterText(
     rawRemote,
@@ -300,12 +332,19 @@ int matchChapterIndex(
     }
   }
 
-  return fallbackIdx;
+  return null;
 }
 
-/// Projects the remote room state into a local global position by matching the
-/// chapter first and syncing to the exact second within that chapter, falling
-/// back to global book time for single-chapter files.
+/// Projects the remote room state into a local global position.
+///
+/// 1. If the remote chapter can be matched by title or number, syncs to the
+///    exact second within that chapter (robust to differing intros/credits).
+/// 2. If it can't, and the editions are structured differently (different
+///    chapter counts), maps by the same *fraction* of the book: guessing the
+///    same chapter index would land in an unrelated part of a book split into,
+///    say, 40 chapters vs 300 files.
+/// 3. Otherwise (same structure, or single-chapter files) uses the chapter
+///    index or global book time.
 int resolveRemoteLocalGlobalMs(
   BookTimeline timeline,
   RoomPlaybackState state, {
@@ -320,13 +359,30 @@ int resolveRemoteLocalGlobalMs(
         ? (nowEpochMs + clockOffsetMs - state.serverTimeMs)
             .clamp(0, 6 * 3600 * 1000)
         : 0;
-    final matchedIdx = matchChapterIndex(
+    final contentIdx = matchChapterIndexByContent(
       timeline.chapters,
       remoteChapterIndex: state.chapterIndex,
       remoteChapterTitle: state.chapterTitle,
       bookTitle: bookTitle,
       rawAlbum: rawAlbum,
     );
+    final remoteChapterCount = state.chapterCount;
+    final sameStructure = remoteChapterCount == null ||
+        remoteChapterCount == timeline.chapters.length;
+    if (contentIdx == null &&
+        !sameStructure &&
+        state.totalDurationMs > 0 &&
+        total > 0) {
+      final remoteGlobal = projectRoomPositionMs(
+        state,
+        nowEpochMs: nowEpochMs,
+        clockOffsetMs: clockOffsetMs,
+      );
+      final fraction = (remoteGlobal / state.totalDurationMs).clamp(0.0, 1.0);
+      return (fraction * total).round().clamp(0, total);
+    }
+    final matchedIdx = contentIdx ??
+        (state.chapterIndex ?? 0).clamp(0, timeline.chapters.length - 1);
     final projectedInChapter = math.max(
       0,
       state.positionInChapterMs! +

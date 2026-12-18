@@ -480,22 +480,38 @@ class VellumDatabase {
     _notifyBooksChanged(bookIds.toSet());
   }
 
+  Future<int> countBooksForRoot(String rootId) async {
+    final rows = await _db.rawQuery(
+      'SELECT COUNT(*) AS n FROM books WHERE root_id = ?',
+      [rootId],
+    );
+    return (rows.first['n'] as int?) ?? 0;
+  }
+
+  /// Deletes books of [rootId] that a scan did not find. Books whose folder is
+  /// inside one of [protectedDirs] (folders the scan failed to list) are kept,
+  /// since deletion cascades to their progress and bookmarks.
   Future<void> deleteMissingBooksForRoot(
     String rootId,
-    Set<String> presentBookIds,
-  ) async {
+    Set<String> presentBookIds, {
+    Set<String> protectedDirs = const {},
+  }) async {
     final deletedIds = <String>{};
+    bool isProtected(String folder) => protectedDirs.any(
+          (dir) => p.equals(dir, folder) || p.isWithin(dir, folder),
+        );
     await _db.transaction((txn) async {
       final rows = await txn.query(
         'books',
-        columns: ['id'],
+        columns: ['id', 'folder_path'],
         where: 'root_id = ?',
         whereArgs: [rootId],
       );
       final batch = txn.batch();
       for (final row in rows) {
         final id = row['id']! as String;
-        if (!presentBookIds.contains(id)) {
+        final folder = row['folder_path'] as String? ?? '';
+        if (!presentBookIds.contains(id) && !isProtected(folder)) {
           deletedIds.add(id);
           batch.delete('books', where: 'id = ?', whereArgs: [id]);
         }

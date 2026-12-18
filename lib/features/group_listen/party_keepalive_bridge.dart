@@ -3,19 +3,15 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Abstracts Android's Listening Party foreground keepalive service, Wi-Fi lock,
-/// and network-handoff callbacks so tests run cleanly without platform channels.
-abstract class PartyKeepaliveBridge {
-  void setCallbacks({
-    VoidCallback? onNetworkChanged,
-    VoidCallback? onLeaveRequested,
-  });
+import '../../core/utils/debug_log.dart';
 
-  Future<void> syncState({
-    required bool active,
-    String? roomCode,
-    required bool needsFallbackService,
-  });
+/// Abstracts Android's Listening Party keepalive (wake lock, Wi-Fi lock and
+/// network-handoff callbacks; see `PartyKeepaliveController.kt`) so tests run
+/// cleanly without platform channels.
+abstract class PartyKeepaliveBridge {
+  void setCallbacks({VoidCallback? onNetworkChanged});
+
+  Future<void> syncState({required bool active});
 
   void dispose();
 }
@@ -31,16 +27,11 @@ class MethodChannelPartyKeepaliveBridge implements PartyKeepaliveBridge {
       MethodChannel('dev.vellum.vellum/party_keepalive');
 
   VoidCallback? _onNetworkChanged;
-  VoidCallback? _onLeaveRequested;
   bool _disposed = false;
 
   @override
-  void setCallbacks({
-    VoidCallback? onNetworkChanged,
-    VoidCallback? onLeaveRequested,
-  }) {
+  void setCallbacks({VoidCallback? onNetworkChanged}) {
     _onNetworkChanged = onNetworkChanged;
-    _onLeaveRequested = onLeaveRequested;
   }
 
   Future<void> _handleMethodCall(MethodCall call) async {
@@ -48,34 +39,27 @@ class MethodChannelPartyKeepaliveBridge implements PartyKeepaliveBridge {
     switch (call.method) {
       case 'onNetworkChanged':
         _onNetworkChanged?.call();
-      case 'onNotificationLeave':
-        _onLeaveRequested?.call();
     }
   }
 
   @override
-  Future<void> syncState({
-    required bool active,
-    String? roomCode,
-    required bool needsFallbackService,
-  }) async {
+  Future<void> syncState({required bool active}) async {
     if (_disposed || kIsWeb || !Platform.isAndroid) return;
     try {
       await _channel.invokeMethod<void>('setKeepaliveState', {
         'active': active,
-        'roomCode': roomCode,
-        'needsFallbackService': needsFallbackService,
       });
     } on MissingPluginException {
       // Ignore in headless widget/unit tests where MainActivity is absent.
-    } catch (_) {}
+    } catch (e) {
+      vlog('party', 'Keepalive sync failed (active=$active)', e);
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
     _onNetworkChanged = null;
-    _onLeaveRequested = null;
     if (!kIsWeb && Platform.isAndroid) {
       _channel.setMethodCallHandler(null);
     }
@@ -84,17 +68,10 @@ class MethodChannelPartyKeepaliveBridge implements PartyKeepaliveBridge {
 
 class NoopPartyKeepaliveBridge implements PartyKeepaliveBridge {
   @override
-  void setCallbacks({
-    VoidCallback? onNetworkChanged,
-    VoidCallback? onLeaveRequested,
-  }) {}
+  void setCallbacks({VoidCallback? onNetworkChanged}) {}
 
   @override
-  Future<void> syncState({
-    required bool active,
-    String? roomCode,
-    required bool needsFallbackService,
-  }) async {}
+  Future<void> syncState({required bool active}) async {}
 
   @override
   void dispose() {}

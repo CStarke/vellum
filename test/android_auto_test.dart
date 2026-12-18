@@ -1,6 +1,12 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:vellum/core/models/audiobook.dart';
 import 'package:vellum/features/player/android_auto_library.dart';
+import 'package:vellum/features/player/cover_uri_signer.dart';
 
 BookWithDetails _makeBook({
   required String id,
@@ -219,6 +225,42 @@ void main() {
       final desktopUri =
           resolveCoverArtUri('/covers/a.jpg', useAndroidProvider: false);
       expect(desktopUri?.scheme, 'file');
+    });
+
+    test('content cover URIs carry an HMAC signature of the exact path', () {
+      final key = List<int>.generate(32, (i) => i);
+      CoverUriSigner.setKeyForTesting(key);
+      addTearDown(() => CoverUriSigner.setKeyForTesting(null));
+
+      const path = '/storage/emulated/0/Audiobooks/Dune/cover.jpg';
+      final uri = resolveCoverArtUri('  $path ', useAndroidProvider: true)!;
+      expect(uri.queryParameters['path'], path);
+      // Must match CoverArtProvider.kt: hex HMAC-SHA256(key, utf8(path)).
+      expect(
+        uri.queryParameters['sig'],
+        Hmac(sha256, key).convert(utf8.encode(path)).toString(),
+      );
+      // A different path never shares the signature.
+      final other = resolveCoverArtUri('/storage/emulated/0/DCIM/me.jpg',
+          useAndroidProvider: true)!;
+      expect(other.queryParameters['sig'], isNot(uri.queryParameters['sig']));
+    });
+
+    test('signer creates a 32-byte key once and reuses it', () async {
+      final dir = await Directory.systemTemp.createTemp('vellum_sig_');
+      addTearDown(() async {
+        CoverUriSigner.setKeyForTesting(null);
+        await dir.delete(recursive: true);
+      });
+      await CoverUriSigner.init(dir.path);
+      final keyFile = File(p.join(dir.path, CoverUriSigner.keyFileName));
+      final first = await keyFile.readAsBytes();
+      expect(first, hasLength(32));
+      final sig = CoverUriSigner.sign('/a.jpg');
+
+      await CoverUriSigner.init(dir.path);
+      expect(await keyFile.readAsBytes(), first);
+      expect(CoverUriSigner.sign('/a.jpg'), sig);
     });
   });
 }

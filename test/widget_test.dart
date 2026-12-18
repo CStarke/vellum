@@ -89,12 +89,6 @@ class _FakeAudioHandler extends Fake implements VellumAudioHandler {
   }
 
   @override
-  bool get hasMediaForeground => false;
-
-  @override
-  Stream<bool> get mediaForegroundStream => const Stream<bool>.empty();
-
-  @override
   Future<void> setListeningPartyActive(bool active) async {}
 
   @override
@@ -2051,9 +2045,11 @@ void main() {
     final manifest =
         File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
     expect(manifest, isNot(contains('MANAGE_EXTERNAL_STORAGE')));
-    expect(manifest, contains('FOREGROUND_SERVICE_REMOTE_MESSAGING'));
-    expect(manifest, contains('PartyKeepaliveService'));
-    expect(manifest, contains('android:foregroundServiceType="remoteMessaging"'));
+    // The party relies on the media notification staying in the foreground,
+    // not a separate "remote messaging" service (a Play policy risk).
+    expect(manifest, isNot(contains('FOREGROUND_SERVICE_REMOTE_MESSAGING')));
+    expect(manifest, isNot(contains('remoteMessaging')));
+    expect(manifest, contains('android:foregroundServiceType="mediaPlayback"'));
   });
 
   testWidgets('LibraryScreen PopScope closes search without exiting route',

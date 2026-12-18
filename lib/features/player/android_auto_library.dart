@@ -5,6 +5,7 @@ import 'package:audio_service/audio_service.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/library_grouping.dart';
 import '../../core/utils/time_format.dart';
+import 'cover_uri_signer.dart';
 
 /// Builds [MediaItem] art URIs for notification, lockscreen, and Android Auto.
 ///
@@ -18,11 +19,13 @@ Uri? resolveCoverArtUri(String? coverPath, {bool? useAndroidProvider}) {
   if (!useContent) {
     return Uri.file(trimmed);
   }
+  // CoverArtProvider only serves paths carrying a valid signature.
+  final sig = CoverUriSigner.sign(trimmed);
   return Uri(
     scheme: 'content',
     host: 'dev.vellum.vellum.covers',
     path: '/cover',
-    queryParameters: <String, String>{'path': trimmed},
+    queryParameters: <String, String>{'path': trimmed, 'sig': ?sig},
   );
 }
 

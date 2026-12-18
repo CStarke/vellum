@@ -602,7 +602,9 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        Icons.headphones_rounded,
+                        member.online
+                            ? Icons.headphones_rounded
+                            : Icons.wifi_off_rounded,
                         size: 13,
                         color: member.clientId == groupState.clientId
                             ? accent
@@ -612,10 +614,14 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
                       Text(
                         member.clientId == groupState.clientId
                             ? '${member.name} (You)'
-                            : member.name,
-                        style: const TextStyle(
+                            : member.online
+                                ? member.name
+                                : '${member.name} · reconnecting…',
+                        style: TextStyle(
                           fontSize: 12,
-                          color: VellumPalette.textPrimary,
+                          color: member.online
+                              ? VellumPalette.textPrimary
+                              : VellumPalette.textSecondary,
                         ),
                       ),
                     ],

@@ -18,18 +18,9 @@ import '../tool/relay.dart';
 class _StubAudioHandler extends Fake implements VellumAudioHandler {
   final List<bool> listeningPartyStates = [];
   final List<bool> pausedIdleSleepCalls = [];
-  final StreamController<bool> mediaForegroundController =
-      StreamController<bool>.broadcast();
-  bool mediaForeground = false;
 
   @override
   bool get isHeldByInterruption => false;
-
-  @override
-  bool get hasMediaForeground => mediaForeground;
-
-  @override
-  Stream<bool> get mediaForegroundStream => mediaForegroundController.stream;
 
   @override
   ActivePlaybackSnapshot get currentSnapshot => const ActivePlaybackSnapshot();
@@ -48,41 +39,29 @@ class _StubAudioHandler extends Fake implements VellumAudioHandler {
     pausedIdleSleepCalls.add(sleep);
   }
 
-  void setMediaForeground(bool value) {
-    mediaForeground = value;
-    mediaForegroundController.add(value);
+  Future<void> Function()? beforeTaskRemoved;
+
+  @override
+  void setBeforeTaskRemoved(Future<void> Function()? callback) {
+    beforeTaskRemoved = callback;
   }
 
-  Future<void> closeStreams() => mediaForegroundController.close();
+  Future<void> closeStreams() async {}
 }
 
 class _RecordingKeepaliveBridge implements PartyKeepaliveBridge {
-  final List<({bool active, String? roomCode, bool needsFallbackService})>
-      syncCalls = [];
+  final List<({bool active})> syncCalls = [];
   VoidCallback? onNetworkChanged;
-  VoidCallback? onLeaveRequested;
   bool disposed = false;
 
   @override
-  void setCallbacks({
-    VoidCallback? onNetworkChanged,
-    VoidCallback? onLeaveRequested,
-  }) {
+  void setCallbacks({VoidCallback? onNetworkChanged}) {
     this.onNetworkChanged = onNetworkChanged;
-    this.onLeaveRequested = onLeaveRequested;
   }
 
   @override
-  Future<void> syncState({
-    required bool active,
-    String? roomCode,
-    required bool needsFallbackService,
-  }) async {
-    syncCalls.add((
-      active: active,
-      roomCode: roomCode,
-      needsFallbackService: needsFallbackService,
-    ));
+  Future<void> syncState({required bool active}) async {
+    syncCalls.add((active: active));
   }
 
   @override
@@ -356,6 +335,88 @@ void main() {
       expect(target.chapterIndex, 2); // Matched "02 - Occlumency" despite index shift!
       expect(target.positionInChapterMs, 48000); // Exact 42s + 4s*1.5x inside chapter.
     });
+
+    test('unmatched chapters across different editions map by book fraction', () {
+      // Local: 4 numbered files of 25 min. Remote: 40 chapters with titles that
+      // share nothing with ours (no text or number match possible).
+      final chapters = [
+        for (var i = 0; i < 4; i++)
+          Chapter(
+            id: 'f$i',
+            bookId: 'b',
+            indexNum: i,
+            title: 'Part ${'ABCD'[i]}',
+            filePath: '/b/$i.mp3',
+            startOffsetMs: 0,
+            durationMs: 1500000,
+          ),
+      ];
+      final timeline = BookTimeline(chapters); // 100 min total
+      const remote = RoomPlaybackState(
+        seq: 3,
+        bookTitle: 'Dune',
+        totalDurationMs: 6000000, // also 100 min
+        playing: false,
+        globalPositionMs: 4500000, // 75% through
+        speed: 1.0,
+        serverTimeMs: 1,
+        chapterIndex: 2, // index 2 locally would be minute 50-75: wrong
+        chapterTitle: 'The Spice Must Flow',
+        positionInChapterMs: 10000,
+        chapterCount: 40,
+      );
+      final local = resolveRemoteLocalGlobalMs(
+        timeline,
+        remote,
+        bookTitle: 'Dune',
+        rawAlbum: 'Dune',
+        nowEpochMs: 1,
+        clockOffsetMs: 0,
+      );
+      expect(local, 4500000);
+
+      // Same structure (or an older client that omits chapterCount) keeps the
+      // chapter-index behaviour.
+      const legacy = RoomPlaybackState(
+        seq: 3,
+        bookTitle: 'Dune',
+        totalDurationMs: 6000000,
+        playing: false,
+        globalPositionMs: 4500000,
+        speed: 1.0,
+        serverTimeMs: 1,
+        chapterIndex: 2,
+        chapterTitle: 'The Spice Must Flow',
+        positionInChapterMs: 10000,
+      );
+      expect(
+        resolveRemoteLocalGlobalMs(
+          timeline,
+          legacy,
+          bookTitle: 'Dune',
+          rawAlbum: 'Dune',
+          nowEpochMs: 1,
+          clockOffsetMs: 0,
+        ),
+        3000000 + 10000,
+      );
+    });
+
+    test('room state parses numbers sent as doubles by the JS relay', () {
+      final state = RoomPlaybackState.fromMap({
+        'seq': 4.0,
+        'bookTitle': 'Dune',
+        'totalDurationMs': 6000000.0,
+        'playing': true,
+        'globalPositionMs': 1500.0,
+        'speed': 1,
+        'serverTimeMs': 99.0,
+        'chapterCount': 12.0,
+      });
+      expect(state.seq, 4);
+      expect(state.globalPositionMs, 1500);
+      expect(state.chapterCount, 12);
+    });
   });
 
   group('LocalGroupListenRelay WebSocket integration', () {
@@ -525,21 +586,16 @@ void main() {
       expect(handler.listeningPartyStates, [true, false]);
     });
 
-    test('keepalive bridge tracks fallback service, media handoff, and leave', () async {
+    test('keepalive is held for the whole party and released on leave', () async {
       final handler = _StubAudioHandler();
       addTearDown(handler.closeStreams);
       final bridge = _RecordingKeepaliveBridge();
-      final channels = <_StubChannel>[];
       final controller = GroupListenController(
         audioHandler: handler,
         keepaliveBridge: bridge,
         loadLibraryBooks: () async => const [],
         readSettings: () => const AppSettings(),
-        channelFactory: (_) {
-          final ch = _StubChannel(readyFuture: Future.value());
-          channels.add(ch);
-          return ch;
-        },
+        channelFactory: (_) => _StubChannel(readyFuture: Future.value()),
       );
       addTearDown(controller.dispose);
 
@@ -548,23 +604,12 @@ void main() {
         fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
-
       expect(bridge.syncCalls.last.active, isTrue);
-      expect(bridge.syncCalls.last.roomCode, 'ROOM42');
-      expect(bridge.syncCalls.last.needsFallbackService, isTrue);
+      expect(bridge.onNetworkChanged, isNotNull);
 
-      // Entering media foreground drops the duplicate fallback service cleanly.
-      handler.setMediaForeground(true);
-      await Future<void>.delayed(Duration.zero);
-      expect(bridge.syncCalls.last.active, isTrue);
-      expect(bridge.syncCalls.last.needsFallbackService, isFalse);
-
-      // Notification "Leave" button exits the room immediately.
-      bridge.onLeaveRequested?.call();
-      await Future<void>.delayed(Duration.zero);
+      await controller.leaveRoom();
       expect(controller.state.isInRoom, isFalse);
       expect(bridge.syncCalls.last.active, isFalse);
-      expect(bridge.syncCalls.last.needsFallbackService, isFalse);
     });
 
     test('pong watchdog reconnects silent sockets and network change recovers', () async {
@@ -678,7 +723,11 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(controller.state.roomState?.seq, 15);
 
-      // Simulate reconnect to recreated room whose seq restarted at 1 -> 2.
+      // Simulate the socket dropping, then reconnecting to a recreated room
+      // whose seq restarted at 1 -> 2.
+      await channels.first.closeIncoming();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.status, GroupListenStatus.reconnecting);
       await controller.onNetworkChanged();
       await Future<void>.delayed(Duration.zero);
       channels.last.emitServerJson({
@@ -859,7 +908,9 @@ void main() {
       host.listen((raw) {
         final decoded = (jsonDecode(raw as String) as Map).cast<String, dynamic>();
         hostMessages.add(decoded);
-        hostEvents.add(decoded);
+        // Teardowns run in reverse order, so hostEvents can close before the
+        // socket stops delivering late presence messages.
+        if (!hostEvents.isClosed) hostEvents.add(decoded);
       });
       host.add(jsonEncode({
         'type': 'join',
@@ -936,6 +987,312 @@ void main() {
       );
     });
   });
+
+  group('Stay connected / leave immediately', () {
+    test('auto-match loads the library once per room book, not per heartbeat',
+        () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      var loads = 0;
+      final channels = <_StubChannel>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: _RecordingKeepaliveBridge(),
+        loadLibraryBooks: () async {
+          loads++;
+          return const []; // nothing matches
+        },
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          final ch = _StubChannel(readyFuture: Future.value());
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      Map<String, dynamic> state(int seq, String title) => {
+            'seq': seq,
+            'bookTitle': title,
+            'totalDurationMs': 600000,
+            'playing': true,
+            'globalPositionMs': seq * 1000,
+            'speed': 1.0,
+            'serverTimeMs': 1,
+          };
+
+      await controller.joinRoom(
+        inviteInput: 'MATCH1',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      final ch = channels.single;
+      ch.emitServerJson({'type': 'welcome', 'members': const [], 'state': state(1, 'Dune')});
+      for (var seq = 2; seq <= 6; seq++) {
+        ch.emitServerJson({'type': 'room_state', 'isHeartbeat': true, 'state': state(seq, 'Dune')});
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(loads, 1);
+
+      // The room switching to another book is worth one more try.
+      ch.emitServerJson({'type': 'room_state', 'isHeartbeat': false, 'state': state(7, 'Emma')});
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(loads, 2);
+    });
+
+    Future<(WebSocket, Stream<Map<String, dynamic>>)> connectRaw(
+      int port,
+      String room,
+    ) async {
+      final ws = await WebSocket.connect('ws://127.0.0.1:$port/ws?room=$room');
+      final events = ws
+          .map((raw) => (jsonDecode(raw as String) as Map).cast<String, dynamic>())
+          .asBroadcastStream();
+      return (ws, events);
+    }
+
+    const hobbitState = {
+      'bookTitle': 'The Hobbit',
+      'totalDurationMs': 3600000,
+      'playing': false,
+      'globalPositionMs': 1000,
+      'speed': 1.0,
+      'chapterIndex': 0,
+      'chapterTitle': 'Chapter 1',
+      'positionInChapterMs': 1000,
+    };
+
+    test('relay resends missed state when a ping reports a stale seq', () async {
+      final relay = LocalGroupListenRelay();
+      final port = await relay.start();
+      addTearDown(relay.stop);
+
+      final (host, hostEvents) = await connectRaw(port, 'CATCH1');
+      addTearDown(host.close);
+      host.add(jsonEncode({
+        'type': 'join',
+        'clientId': 'host',
+        'name': 'Maya',
+        'state': hobbitState,
+      }));
+      await hostEvents.firstWhere((m) => m['type'] == 'welcome');
+
+      final (friend, friendEvents) = await connectRaw(port, 'CATCH1');
+      addTearDown(friend.close);
+      friend.add(jsonEncode({'type': 'join', 'clientId': 'friend', 'name': 'Alex'}));
+      await friendEvents.firstWhere((m) => m['type'] == 'welcome');
+
+      // Host resumes (seq 2). Pretend the friend never received it.
+      host.add(jsonEncode({
+        'type': 'update_state',
+        'actionLabel': 'Maya resumed',
+        'state': {...hobbitState, 'playing': true},
+      }));
+      await hostEvents.firstWhere((m) => m['type'] == 'ack');
+
+      final catchUp = friendEvents.firstWhere(
+        (m) => m['type'] == 'room_state' && m['catchUp'] == true,
+      );
+      friend.add(jsonEncode({'type': 'ping', 'clientTimeMs': 1, 'lastSeq': 1}));
+      final resent = await catchUp;
+      expect((resent['state'] as Map)['seq'], 2);
+      expect((resent['state'] as Map)['playing'], isTrue);
+    });
+
+    test('relay rejects joins to rooms nobody started', () async {
+      final relay = LocalGroupListenRelay();
+      final port = await relay.start();
+      addTearDown(relay.stop);
+
+      final (ws, events) = await connectRaw(port, 'TYPO99');
+      addTearDown(ws.close);
+      ws.add(jsonEncode({'type': 'join', 'clientId': 'c1', 'name': 'Alex'}));
+      final reply = await events.first;
+      expect(reply['type'], 'room_not_found');
+    });
+
+    test('relay evicts the old socket when the same client rejoins', () async {
+      final relay = LocalGroupListenRelay();
+      final port = await relay.start();
+      addTearDown(relay.stop);
+
+      final (host, hostEvents) = await connectRaw(port, 'GHOST1');
+      addTearDown(host.close);
+      host.add(jsonEncode({
+        'type': 'join',
+        'clientId': 'host',
+        'name': 'Maya',
+        'state': hobbitState,
+      }));
+      await hostEvents.firstWhere((m) => m['type'] == 'welcome');
+
+      final (oldSock, oldEvents) = await connectRaw(port, 'GHOST1');
+      oldSock.add(jsonEncode({'type': 'join', 'clientId': 'friend', 'name': 'Alex'}));
+      await oldEvents.firstWhere((m) => m['type'] == 'welcome');
+      final oldClosed = oldSock.done;
+
+      final (newSock, newEvents) = await connectRaw(port, 'GHOST1');
+      addTearDown(newSock.close);
+      newSock.add(jsonEncode({'type': 'join', 'clientId': 'friend', 'name': 'Alex'}));
+      final welcome = await newEvents.firstWhere((m) => m['type'] == 'welcome');
+
+      await oldClosed.timeout(const Duration(seconds: 2));
+      expect(oldSock.closeCode, 4001);
+      final ids = [for (final m in welcome['members'] as List) (m as Map)['clientId']];
+      expect(ids, ['host', 'friend']);
+    });
+
+    test('relay ignores a heartbeat that would un-pause a paused room', () async {
+      final relay = LocalGroupListenRelay();
+      final port = await relay.start();
+      addTearDown(relay.stop);
+
+      final (host, hostEvents) = await connectRaw(port, 'RACE01');
+      addTearDown(host.close);
+      host.add(jsonEncode({
+        'type': 'join',
+        'clientId': 'host',
+        'name': 'Maya',
+        'state': hobbitState, // paused
+      }));
+      await hostEvents.firstWhere((m) => m['type'] == 'welcome');
+
+      host.add(jsonEncode({
+        'type': 'heartbeat',
+        'state': {...hobbitState, 'playing': true},
+      }));
+      final ack = await hostEvents.firstWhere((m) => m['type'] == 'ack');
+      expect(ack['seq'], 1, reason: 'state must not advance');
+    });
+
+    test('network change keeps a healthy socket instead of reconnecting', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      var connectCount = 0;
+      final channels = <_StubChannel>[];
+      final sent = <Map<String, dynamic>>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: _RecordingKeepaliveBridge(),
+        resumeVerifyTimeout: const Duration(milliseconds: 40),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          connectCount++;
+          late final _StubChannel ch;
+          ch = _StubChannel(
+            readyFuture: Future.value(),
+            onAdd: (data) {
+              final msg = (jsonDecode(data as String) as Map).cast<String, dynamic>();
+              sent.add(msg);
+              // A healthy relay answers pings.
+              if (msg['type'] == 'ping') {
+                scheduleMicrotask(() => ch.emitServerJson({
+                      'type': 'pong',
+                      'clientTimeMs': msg['clientTimeMs'],
+                      'serverTimeMs': msg['clientTimeMs'],
+                    }));
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'HEALTH',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      channels.single.emitServerJson({
+        'type': 'welcome',
+        'members': const [],
+        'state': {
+          'seq': 3,
+          'bookTitle': 'Dune',
+          'totalDurationMs': 600000,
+          'playing': false,
+          'globalPositionMs': 0,
+          'speed': 1.0,
+          'serverTimeMs': 1,
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.status, GroupListenStatus.connected);
+
+      await controller.onNetworkChanged();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(connectCount, 1);
+      expect(controller.state.status, GroupListenStatus.connected);
+      // The verify ping reports the last applied seq for catch-up.
+      expect(
+        sent.lastWhere((m) => m['type'] == 'ping')['lastSeq'],
+        3,
+      );
+    });
+
+    test('room_not_found leaves the room with a clear error', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      final channels = <_StubChannel>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: _RecordingKeepaliveBridge(),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) {
+          final ch = _StubChannel(readyFuture: Future.value());
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'TYPO99',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      channels.single.emitServerJson({'type': 'room_not_found'});
+      await Future<void>.delayed(Duration.zero);
+
+      expect(controller.state.isInRoom, isFalse);
+      expect(controller.state.errorMessage, contains('TYPO99'));
+    });
+
+    test('leave is sent even while still connecting, and app close leaves', () async {
+      final handler = _StubAudioHandler();
+      addTearDown(handler.closeStreams);
+      final sent = <String>[];
+      final controller = GroupListenController(
+        audioHandler: handler,
+        keepaliveBridge: _RecordingKeepaliveBridge(),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (_) => _StubChannel(
+          readyFuture: Future.value(),
+          onAdd: (data) =>
+              sent.add(((jsonDecode(data as String) as Map)['type']) as String),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(
+        inviteInput: 'CLOSE1',
+        fallbackRelayUrl: 'https://relay.example.com',
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.state.status, GroupListenStatus.connecting);
+
+      // Swiping the app away runs the registered hook.
+      expect(handler.beforeTaskRemoved, isNotNull);
+      await handler.beforeTaskRemoved!();
+      expect(sent, contains('leave'));
+      expect(controller.state.isInRoom, isFalse);
+    });
+  });
 }
 
 class _FakePartyAudioHandler extends Fake implements VellumAudioHandler {
@@ -962,12 +1319,6 @@ class _FakePartyAudioHandler extends Fake implements VellumAudioHandler {
   bool get isHeldByInterruption => readHeld();
 
   @override
-  bool get hasMediaForeground => false;
-
-  @override
-  Stream<bool> get mediaForegroundStream => const Stream<bool>.empty();
-
-  @override
   Stream<LocalPlaybackControlEvent> get localControlEvents => controlEvents;
 
   @override
@@ -975,6 +1326,9 @@ class _FakePartyAudioHandler extends Fake implements VellumAudioHandler {
 
   @override
   Future<void> setPartyPausedIdleSleep(bool sleep) async {}
+
+  @override
+  void setBeforeTaskRemoved(Future<void> Function()? callback) {}
 
   @override
   Future<void> applyRemotePlaybackState({

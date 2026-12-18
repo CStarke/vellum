@@ -6,9 +6,11 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'core/db/vellum_database.dart';
 import 'features/group_listen/sync_protocol.dart';
+import 'features/player/cover_uri_signer.dart';
 import 'features/player/vellum_audio_handler.dart';
 import 'state/vellum_providers.dart';
 import 'ui/screens/library_screen.dart';
@@ -20,6 +22,10 @@ Future<void> main() async {
 
   final db = await VellumDatabase.open();
   final coverCacheDir = await resolveCoverCacheDir();
+  if (!kIsWeb && Platform.isAndroid) {
+    // Must run before any cover URI is published (notification, Android Auto).
+    await CoverUriSigner.init((await getApplicationSupportDirectory()).path);
+  }
   final initialSettings = await db.getSettings();
   final audioHandler = await VellumAudioHandler.create(
     db,
@@ -64,6 +70,12 @@ class _VellumAppState extends ConsumerState<VellumApp> {
       onHide: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
       onDetach: () => unawaited(audioHandler.persistCurrentSpot(force: true)),
       onExitRequested: () async {
+        final party = ref.read(groupListenControllerProvider);
+        if (party.state.isInRoom) {
+          await party
+              .leaveRoom(awaitClose: true)
+              .timeout(const Duration(seconds: 2), onTimeout: () {});
+        }
         await audioHandler.disposeHandler();
         await db.close();
         return AppExitResponse.exit;

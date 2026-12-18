@@ -9,12 +9,23 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileNotFoundException
+import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Read-only [ContentProvider] exposing cached/sidecar cover images as `content://`
  * URIs so external system processes (such as Android Auto) can display artwork.
+ *
+ * The provider must be exported for those processes, so it only serves paths
+ * Vellum itself published: each URI carries `sig`, an HMAC-SHA256 of `path`
+ * keyed by a per-install secret that the Dart side (`CoverUriSigner`) stores in
+ * [KEY_FILE_NAME] under `filesDir`. Without this check any app on the device
+ * could read every image Vellum can read, including the photo library.
  */
 class CoverArtProvider : ContentProvider() {
+    @Volatile
+    private var cachedKey: ByteArray? = null
     override fun onCreate(): Boolean = true
 
     override fun query(
@@ -71,9 +82,40 @@ class CoverArtProvider : ContentProvider() {
         selectionArgs: Array<out String>?,
     ): Int = 0
 
+    private fun loadKey(): ByteArray? {
+        cachedKey?.let { return it }
+        val dir = context?.filesDir ?: return null
+        return try {
+            val bytes = File(dir, KEY_FILE_NAME).readBytes()
+            if (bytes.size == KEY_LENGTH) bytes.also { cachedKey = it } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun hasValidSignature(path: String, sig: String?): Boolean {
+        if (sig.isNullOrEmpty()) return false
+        val key = loadKey() ?: return false
+        return try {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            val expected = mac.doFinal(path.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            // Constant-time comparison.
+            MessageDigest.isEqual(
+                expected.toByteArray(Charsets.US_ASCII),
+                sig.lowercase().toByteArray(Charsets.US_ASCII),
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun resolveCoverFile(uri: Uri): File? {
+        // Dart signs the exact (trimmed) path string it publishes.
         val rawPath = uri.getQueryParameter("path")?.trim() ?: return null
         if (rawPath.isEmpty()) return null
+        if (!hasValidSignature(rawPath, uri.getQueryParameter("sig"))) return null
 
         val file = try {
             File(rawPath).canonicalFile
@@ -106,5 +148,7 @@ class CoverArtProvider : ContentProvider() {
 
     private companion object {
         val ALLOWED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+        const val KEY_FILE_NAME = "cover_uri_key"
+        const val KEY_LENGTH = 32
     }
 }

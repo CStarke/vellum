@@ -34,7 +34,7 @@ This file tracks completed milestones and remaining work across Vellum's develop
 - [x] **Listening Party (Group Sync)**:
   - Cloudflare Worker + Durable Object WebSocket relay (`relay/src/index.ts`), `vellum://listen` invite deep links, and local LAN relay (`tool/relay.dart`)
   - Chapter-relative position sync across differing editions (e.g., `.m4b` vs multi-file `.mp3`), inline remote activity popups (`NowPlayingScreen`), and notification ducking (`0.25` volume + interruption hold)
-  - Background connection continuity (`AudioService` pause continuity during active rooms, `PartyKeepaliveService` fallback, `WifiLock`, `ConnectivityManager.NetworkCallback`, 10s/18s pong watchdog, 2-minute relay grace)
+  - Background connection continuity (`AudioService` pause continuity during active rooms, party-long `WakeLock`, `WifiLock`, debounced `ConnectivityManager.NetworkCallback`, 10s/18s pong watchdog, relay liveness sweep (30s silence) + 20s reconnect grace, `lastSeq` catch-up, ghost-socket eviction, leave on swipe-away)
 - [x] **Play Store code compliance prep** (scoped storage permissions, `res/raw/keep.xml`, release signing Gradle scaffold — actual Play Console account, keystore generation in `android/key.properties`, and store listing/privacy policy remain for launch)
 - [ ] **iOS build & TestFlight/device validation**
 - [ ] **Windows System Media Transport Controls (SMTC)** deep integration for media-overlay ±skip buttons

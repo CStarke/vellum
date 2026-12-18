@@ -3,13 +3,14 @@ import 'dart:io';
 import 'dart:ui' show Color;
 
 import 'package:audio_service/audio_service.dart';
+import 'package:audio_service_platform_interface/audio_service_platform_interface.dart';
 import 'package:audio_session/audio_session.dart';
-import 'package:flutter/services.dart' show MethodChannel;
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
 import '../../core/db/vellum_database.dart';
 import '../../core/models/audiobook.dart';
+import '../../core/utils/debug_log.dart';
 import '../../core/utils/title_cleaner.dart';
 import 'android_auto_library.dart';
 import 'book_timeline.dart';
@@ -158,8 +159,6 @@ class VellumAudioHandler extends BaseAudioHandler {
   static const int _persistIntervalMs = 3500;
   static const double _duckVolume = 0.25;
   static const int _notificationColorArgb = 0xFFD49B54;
-  static const MethodChannel _audioServiceClientChannel =
-      MethodChannel('com.ryanheise.audio_service.client.methods');
   static const Map<String, dynamic> _androidBrowsableRootExtras =
       <String, dynamic>{
     'android.media.browse.SEARCH_SUPPORTED': true,
@@ -179,25 +178,25 @@ class VellumAudioHandler extends BaseAudioHandler {
       StreamController<ActivePlaybackSnapshot>.broadcast();
   final StreamController<LocalPlaybackControlEvent> _localControlController =
       StreamController<LocalPlaybackControlEvent>.broadcast();
-  final StreamController<bool> _mediaForegroundController =
-      StreamController<bool>.broadcast();
   ActivePlaybackSnapshot _snapshot = const ActivePlaybackSnapshot();
 
   ActivePlaybackSnapshot get currentSnapshot => _snapshot;
   bool get isHeldByInterruption => _heldByInterruption;
-  bool get hasMediaForeground => _hasMediaForeground;
-  Stream<bool> get mediaForegroundStream => _mediaForegroundController.stream;
   Stream<ActivePlaybackSnapshot> get snapshotStream =>
       _snapshotController.stream;
   Stream<LocalPlaybackControlEvent> get localControlEvents =>
       _localControlController.stream;
 
+  /// Non-zero while a command caused by the Listening Party (not the user)
+  /// is executing. Commands run one at a time through [_enqueue], so raising
+  /// this *inside* the queued command suppresses exactly that command's
+  /// control events — never a user's pause/seek queued around it.
   int _remoteSyncDepth = 0;
 
-  Future<T> runRemoteSync<T>(Future<T> Function() action) async {
+  Future<void> _runAsRemoteLocked(Future<void> Function() body) async {
     _remoteSyncDepth++;
     try {
-      return await action();
+      await body();
     } finally {
       _remoteSyncDepth--;
     }
@@ -280,9 +279,17 @@ class VellumAudioHandler extends BaseAudioHandler {
   void cancelSleepTimer() => _sleepTimer.cancel();
 
   Future<void> _onSleepTimerExpired() async {
-    if (_player.playing) {
-      await pause();
+    if (!_player.playing) return;
+    if (_inListeningParty) {
+      // Your sleep timer only pauses you. Like a phone call, this is a local
+      // hold: the party keeps playing, room updates are ignored while held,
+      // and pressing play catches you up to wherever the party is.
+      await _enqueue(
+        () => _pauseForInterruptionLocked(rememberForResume: false),
+      );
+      return;
     }
+    await pause();
   }
 
   StreamSubscription<Duration>? _posSub;
@@ -299,7 +306,14 @@ class VellumAudioHandler extends BaseAudioHandler {
         .catchError((Object _, StackTrace _) {})
         .then((_) async {
       if (!_disposed) {
-        await action();
+        try {
+          await action();
+        } catch (e) {
+          // Most callers fire-and-forget; record failures here once so they
+          // never vanish, then rethrow for callers that do await.
+          vlog('player', 'Playback command failed', e);
+          rethrow;
+        }
       }
     });
     _commandQueue = next;
@@ -332,15 +346,7 @@ class VellumAudioHandler extends BaseAudioHandler {
           onEnsureReadPermission: onEnsureReadPermission,
           audioServiceActive: true,
         ),
-        config: const AudioServiceConfig(
-          androidNotificationChannelId: 'dev.vellum.vellum.playback',
-          androidNotificationChannelName: 'Vellum Playback',
-          androidNotificationIcon: 'drawable/ic_notification',
-          notificationColor: Color(_notificationColorArgb),
-          androidNotificationOngoing: true,
-          androidStopForegroundOnPause: true,
-          androidBrowsableRootExtras: _androidBrowsableRootExtras,
-        ),
+        config: _serviceConfig(stopForegroundOnPause: true),
       );
     } else {
       handler = VellumAudioHandler._(
@@ -471,11 +477,50 @@ class VellumAudioHandler extends BaseAudioHandler {
   }
 
   void _setHasMediaForeground(bool next) {
-    if (_hasMediaForeground == next) return;
     _hasMediaForeground = next;
-    if (!_mediaForegroundController.isClosed) {
-      _mediaForegroundController.add(next);
-    }
+  }
+
+  /// The single source of truth for the media notification / service config,
+  /// used both at startup and when a Listening Party toggles whether the
+  /// notification stays in the foreground while paused.
+  static AudioServiceConfig _serviceConfig({
+    required bool stopForegroundOnPause,
+  }) {
+    return AudioServiceConfig(
+      androidNotificationChannelId: 'dev.vellum.vellum.playback',
+      androidNotificationChannelName: 'Vellum Playback',
+      androidNotificationIcon: 'drawable/ic_notification',
+      notificationColor: const Color(_notificationColorArgb),
+      // audio_service requires ongoing == stopForegroundOnPause when ongoing.
+      androidNotificationOngoing: stopForegroundOnPause,
+      androidStopForegroundOnPause: stopForegroundOnPause,
+      androidBrowsableRootExtras: _androidBrowsableRootExtras,
+    );
+  }
+
+  /// Mirrors audio_service's private `AudioServiceConfig._toMessage()`, so a
+  /// reconfigure sends exactly what [_serviceConfig] describes.
+  static AudioServiceConfigMessage _configMessage(AudioServiceConfig c) {
+    return AudioServiceConfigMessage(
+      androidResumeOnClick: c.androidResumeOnClick,
+      androidNotificationChannelId: c.androidNotificationChannelId,
+      androidNotificationChannelName: c.androidNotificationChannelName,
+      androidNotificationChannelDescription:
+          c.androidNotificationChannelDescription,
+      notificationColor: c.notificationColor,
+      androidNotificationIcon: c.androidNotificationIcon,
+      androidShowNotificationBadge: c.androidShowNotificationBadge,
+      androidNotificationClickStartsActivity:
+          c.androidNotificationClickStartsActivity,
+      androidNotificationOngoing: c.androidNotificationOngoing,
+      androidStopForegroundOnPause: c.androidStopForegroundOnPause,
+      artDownscaleWidth: c.artDownscaleWidth,
+      artDownscaleHeight: c.artDownscaleHeight,
+      fastForwardInterval: c.fastForwardInterval,
+      rewindInterval: c.rewindInterval,
+      preloadArtwork: c.preloadArtwork,
+      androidBrowsableRootExtras: c.androidBrowsableRootExtras,
+    );
   }
 
   Future<void> _configureAndroidForegroundOnPause({
@@ -485,27 +530,16 @@ class VellumAudioHandler extends BaseAudioHandler {
     _stopForegroundOnPause = stopForegroundOnPause;
     if (audioServiceActive && Platform.isAndroid) {
       try {
-        await _audioServiceClientChannel.invokeMethod<void>('configure', {
-          'config': <String, dynamic>{
-            'androidResumeOnClick': true,
-            'androidNotificationChannelId': 'dev.vellum.vellum.playback',
-            'androidNotificationChannelName': 'Vellum Playback',
-            'androidNotificationChannelDescription': null,
-            'notificationColor': _notificationColorArgb,
-            'androidNotificationIcon': 'drawable/ic_notification',
-            'androidShowNotificationBadge': false,
-            'androidNotificationClickStartsActivity': true,
-            'androidNotificationOngoing': stopForegroundOnPause,
-            'androidStopForegroundOnPause': stopForegroundOnPause,
-            'artDownscaleWidth': null,
-            'artDownscaleHeight': null,
-            'fastForwardInterval': 10000,
-            'rewindInterval': 10000,
-            'preloadArtwork': false,
-            'androidBrowsableRootExtras': _androidBrowsableRootExtras,
-          },
-        });
-      } catch (_) {}
+        await AudioServicePlatform.instance.configure(
+          ConfigureRequest(
+            config: _configMessage(
+              _serviceConfig(stopForegroundOnPause: stopForegroundOnPause),
+            ),
+          ),
+        );
+      } catch (e) {
+        vlog('audio', 'Reconfiguring media notification failed', e);
+      }
     }
     if (stopForegroundOnPause && !_player.playing && _hasMediaForeground) {
       _setHasMediaForeground(false);
@@ -666,16 +700,22 @@ class VellumAudioHandler extends BaseAudioHandler {
     _publishAudioServiceState();
   }
 
+  /// Opens [details]. Pass [fromRemoteSync] when the Listening Party (not the
+  /// user) is switching books, so the switch isn't broadcast back to the room.
   Future<void> openBook(
     BookWithDetails details, {
     bool autoPlay = true,
     int? overrideGlobalMs,
+    bool fromRemoteSync = false,
   }) =>
-      _enqueue(() => _openBookLocked(
-            details,
-            autoPlay: autoPlay,
-            overrideGlobalMs: overrideGlobalMs,
-          ));
+      _enqueue(() {
+        Future<void> open() => _openBookLocked(
+              details,
+              autoPlay: autoPlay,
+              overrideGlobalMs: overrideGlobalMs,
+            );
+        return fromRemoteSync ? _runAsRemoteLocked(open) : open();
+      });
 
   Future<void> _openBookLocked(
     BookWithDetails details, {
@@ -878,7 +918,9 @@ class VellumAudioHandler extends BaseAudioHandler {
     // just_audio's play() Future stays pending until pause/stop/completion;
     // awaiting it here would deadlock _commandQueue against pause/skip/seek.
     unawaited(
-      _player.play().catchError((Object _, StackTrace _) {}),
+      _player.play().catchError((Object e, StackTrace _) {
+        vlog('player', 'play() failed', e);
+      }),
     );
     _syncOutputs(clearError: true);
     if (emitControl) {
@@ -928,8 +970,25 @@ class VellumAudioHandler extends BaseAudioHandler {
     _syncOutputs(publishMediaItem: false);
   }
 
+  Future<void> Function()? _beforeTaskRemoved;
+
+  /// Registers work to run (bounded) when the user swipes Vellum away from
+  /// Recents, before playback stops — e.g. leaving a Listening Party so other
+  /// members see it immediately.
+  void setBeforeTaskRemoved(Future<void> Function()? callback) {
+    _beforeTaskRemoved = callback;
+  }
+
   @override
   Future<void> onTaskRemoved() async {
+    final before = _beforeTaskRemoved;
+    if (before != null) {
+      try {
+        await before().timeout(const Duration(milliseconds: 1500));
+      } catch (e) {
+        vlog('player', 'Task-removed hook failed', e);
+      }
+    }
     await stop();
     await super.onTaskRemoved();
   }
@@ -1128,8 +1187,8 @@ class VellumAudioHandler extends BaseAudioHandler {
     int? globalPositionMs,
     double? speed,
   }) =>
-      runRemoteSync(
-        () => _enqueue(() async {
+      _enqueue(
+        () => _runAsRemoteLocked(() async {
           if (_disposed) return;
           _smartRewind.markExplicitSeek();
           if (!await _ensureSourceReadyLocked()) return;
@@ -1562,7 +1621,6 @@ class VellumAudioHandler extends BaseAudioHandler {
     _childrenSinks.clear();
     await _player.dispose();
     await _sleepTimerController?.dispose();
-    await _mediaForegroundController.close();
     await _localControlController.close();
     await _snapshotController.close();
   }
