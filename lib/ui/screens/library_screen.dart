@@ -13,6 +13,7 @@ import '../widgets/collection_folders.dart';
 import '../widgets/folder_flight_overlay.dart';
 import '../widgets/library_book_tiles.dart';
 import '../widgets/mini_player_bar.dart';
+import '../widgets/scan_overlay.dart';
 import 'book_detail_screen.dart';
 import 'settings_screen.dart';
 
@@ -610,7 +611,6 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
     final groupSingleBooks = settings.groupSingleBooks;
     final showFolderView =
         groupBy != LibraryGroupBy.none && groupStyle != LibraryGroupStyle.inline;
-    final accent = Theme.of(context).colorScheme.primary;
     final hasMiniPlayer = ref.watch(
       playbackSnapshotProvider.select((s) => s.value?.book != null),
     );
@@ -725,16 +725,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
                     onPressed: scanStatus.isScanning
                         ? null
                         : () => ref.read(libraryControllerProvider).rescanAll(),
-                    icon: scanStatus.isScanning
-                        ? SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: accent,
-                            ),
-                          )
-                        : const Icon(Icons.refresh_rounded),
+                    icon: const Icon(Icons.refresh_rounded),
                   ),
                   IconButton(
                     tooltip: 'Settings',
@@ -749,12 +740,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
                   ),
                 ],
               ),
-      body: Column(
+      body: Stack(
+        fit: StackFit.expand,
         children: [
-          if (scanStatus.isScanning || scanStatus.error != null)
-            _ScanBanner(status: scanStatus),
-          Expanded(
-            child: GestureDetector(
+          GestureDetector(
               behavior: HitTestBehavior.translucent,
               onTap: effectiveSelectionMode ? clearSelection : null,
               child: KeyedSubtree(
@@ -936,6 +925,18 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
               },
             ),
             ),
+            ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: ScanOverlay(
+              status: scanStatus,
+              onDismissError: () =>
+                  ref.read(libraryControllerProvider).dismissScanError(),
+              onRetry: () => ref.read(libraryControllerProvider).rescanAll(),
+              onOpenSettings: () =>
+                  ref.read(libraryControllerProvider).openPermissionSettings(),
             ),
           ),
         ],
@@ -1174,50 +1175,6 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => BookDetailScreen(bookId: details.book.id),
-      ),
-    );
-  }
-}
-
-class _ScanBanner extends StatelessWidget {
-  const _ScanBanner({required this.status});
-
-  final ScanStatus status;
-
-  @override
-  Widget build(BuildContext context) {
-    final isError = status.error != null;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      color: isError
-          ? const Color(0xFF3A1E1B)
-          : VellumPalette.surfaceElevated,
-      child: Row(
-        children: [
-          if (status.isScanning)
-            const Padding(
-              padding: EdgeInsets.only(right: 10),
-              child: SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-            ),
-          Expanded(
-            child: Text(
-              isError
-                  ? status.error!
-                  : 'Scanning: ${status.currentLabel} (${status.booksFound} found)',
-              maxLines: isError ? 5 : 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: VellumPalette.textSecondary,
-                fontSize: 12.5,
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }

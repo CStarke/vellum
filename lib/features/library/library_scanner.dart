@@ -70,6 +70,10 @@ class LibraryScanner {
   );
   static final _nonAlphaNumRe = RegExp(r'[^\p{L}\p{N}]', unicode: true);
 
+  /// Books met while reading a folder of loose files but not saved yet, since
+  /// every file has to be read before they can be grouped.
+  int _sighted = 0;
+
   void _recordDiscoveredBook(
     Set<String>? discoveredBookIds,
     String bookId,
@@ -80,7 +84,7 @@ class LibraryScanner {
     discoveredBookIds.add(bookId);
     onProgress?.call(
       ScanProgress(
-        booksFound: discoveredBookIds.length,
+        booksFound: discoveredBookIds.length + _sighted,
         currentPath: currentPath,
       ),
     );
@@ -102,6 +106,7 @@ class LibraryScanner {
   }) async {
     final dir = Directory(root.path);
     _unreadableDirs = const {};
+    _sighted = 0;
     if (!await dir.exists()) {
       throw FileSystemException(
         'Folder not found, so its existing books were kept. Check that the '
@@ -606,6 +611,12 @@ class LibraryScanner {
         }
       } else {
         final multiFileCandidates = <_ScannedTrack>[];
+        String albumOf(_ScannedTrack t) {
+          final album = t.meta.album?.trim() ?? '';
+          return album.isEmpty ? p.basename(dir.path) : album;
+        }
+
+        final sightedAlbums = <String>{};
         var sawStandalone = false;
         var partUnreadable = false;
         for (final file in remainingAudio) {
@@ -667,22 +678,34 @@ class LibraryScanner {
             }
           } else {
             multiFileCandidates.add(track);
+            final album = albumOf(track);
+            if (sightedAlbums.add(album)) {
+              _sighted++;
+              onProgress?.call(
+                ScanProgress(
+                  booksFound: discoveredBookIds.length + _sighted,
+                  currentPath: parseBookTitle(
+                    album,
+                    cleanPrefixes: cleanAlbumPrefixes,
+                  ).displayTitle,
+                ),
+              );
+            }
           }
         }
 
         // With a part unreadable we can't tell which book it belongs to, so
         // saving would drop chapters or split the book. Leave them untouched.
+        if (partUnreadable) _sighted -= sightedAlbums.length;
         if (multiFileCandidates.isNotEmpty && !partUnreadable) {
           // Group by Album tag if multiple distinct albums live in the same folder.
           final byAlbum = <String, List<_ScannedTrack>>{};
           for (final t in multiFileCandidates) {
-            final key = (t.meta.album?.trim().isNotEmpty == true)
-                ? t.meta.album!.trim()
-                : p.basename(dir.path);
-            (byAlbum[key] ??= []).add(t);
+            (byAlbum[albumOf(t)] ??= []).add(t);
           }
 
           if (byAlbum.length == 1 && !sawStandalone) {
+            _sighted--;
             await _saveMultiFileBook(
               root: root,
               bookDir: dir,
@@ -696,6 +719,7 @@ class LibraryScanner {
             );
           } else {
             for (final entry in byAlbum.entries) {
+              _sighted--;
               final albumSuffix = entry.key;
               final albumBookId =
                   _stableId('${root.id}|dir|${dir.path}|$albumSuffix');

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
@@ -179,18 +180,50 @@ class BooksNotifier extends AsyncNotifier<List<BookWithDetails>> {
   }
 }
 
+/// What a finished scan changed, over every folder it covered.
+class ScanResult {
+  const ScanResult({
+    required this.added,
+    required this.removed,
+    required this.total,
+  });
+
+  final int added;
+  final int removed;
+  final int total;
+}
+
+/// What the user can do about a scan problem.
+enum ScanErrorAction { none, retry, openSettings }
+
 class ScanStatus {
   const ScanStatus({
     this.isScanning = false,
     this.booksFound = 0,
-    this.currentLabel = '',
+    this.expectedBooks,
+    this.folder = '',
+    this.recentBooks = const [],
+    this.result,
     this.error,
+    this.errorAction = ScanErrorAction.none,
   });
 
   final bool isScanning;
   final int booksFound;
-  final String currentLabel;
+
+  /// Books known before the scan, or null if there were none to go by.
+  final int? expectedBooks;
+
+  /// The library folder being scanned.
+  final String folder;
+
+  /// Titles of the last few books found, newest last.
+  final List<String> recentBooks;
+
+  /// Set once a scan finishes without problems.
+  final ScanResult? result;
   final String? error;
+  final ScanErrorAction errorAction;
 }
 
 final scanStatusProvider = NotifierProvider<ScanStatusNotifier, ScanStatus>(
@@ -312,6 +345,7 @@ class LibraryController {
       _ref.read(scanStatusProvider.notifier).setStatus(
             const ScanStatus(
               error: 'Audio storage permission is needed to scan local folders.',
+              errorAction: ScanErrorAction.openSettings,
             ),
           );
       return null;
@@ -354,108 +388,146 @@ class LibraryController {
     return uri.toString();
   }
 
-  Future<bool> scanRoot(
-    LibraryRoot root, {
-    bool forceFullRescan = false,
+  Future<bool> scanRoot(LibraryRoot root, {bool forceFullRescan = false}) =>
+      _scanRoots([root], forceFullRescan: forceFullRescan);
+
+  Future<void> rescanAll({bool forceFullRescan = false}) async {
+    final roots = await _ref.read(vellumDatabaseProvider).getLibraryRoots();
+    if (roots.isEmpty) return;
+    await _scanRoots(roots, forceFullRescan: forceFullRescan);
+  }
+
+  Future<Set<String>> _bookIdsIn(List<LibraryRoot> roots) async {
+    final db = _ref.read(vellumDatabaseProvider);
+    return {
+      for (final root in roots)
+        ...(await db.getBookScanIndexForRoot(root.id)).keys,
+    };
+  }
+
+  /// Scans [roots] as one scan with one result. A problem in one folder does
+  /// not stop the others.
+  Future<bool> _scanRoots(
+    List<LibraryRoot> roots, {
+    required bool forceFullRescan,
   }) async {
     while (_activeScan != null) {
       await _activeScan;
     }
-    var ok = true;
     final completer = Completer<void>();
     _activeScan = completer.future;
+    final status = _ref.read(scanStatusProvider.notifier);
+    final errors = <String>[];
+    var action = ScanErrorAction.retry;
+    void fail(LibraryRoot root, String reason) =>
+        errors.add(roots.length == 1 ? reason : '${root.label}: $reason');
     try {
-      final db = _ref.read(vellumDatabaseProvider);
-      final coverDir = _ref.read(coverCacheDirProvider);
-      final sampleFile = await db.getSampleChapterPathForRoot(root.id);
-      final permitted = await _ensurePermissions(
-        probePath: sampleFile ?? root.path,
-      );
-      if (!permitted) {
-        _ref.read(scanStatusProvider.notifier).setStatus(
-              const ScanStatus(
-                isScanning: false,
-                error:
-                    'Storage permission is needed to read audiobooks. Grant Audio access in Settings and rescan.',
+      final before = await _bookIdsIn(roots);
+      var found = 0;
+      var recent = const <String>[];
+      for (final root in roots) {
+        try {
+          if (!await _canRead(root)) {
+            action = ScanErrorAction.openSettings;
+            fail(
+              root,
+              'Storage permission is needed to read audiobooks. Grant Audio '
+              'access in Settings and rescan.',
+            );
+            continue;
+          }
+          final foundBefore = found;
+          var reported = 0;
+          void report(int count, [String? title]) {
+            // A book met early is reported again once it is saved.
+            if (title != null && count > reported) {
+              recent = [...recent.skip(math.max(0, recent.length - 7)), title];
+            }
+            reported = count;
+            status.setStatus(
+              ScanStatus(
+                isScanning: true,
+                booksFound: foundBefore + count,
+                expectedBooks: before.isEmpty ? null : before.length,
+                folder: root.label,
+                recentBooks: recent,
               ),
             );
-        return false;
+          }
+
+          report(0);
+          final db = _ref.read(vellumDatabaseProvider);
+          final settings = await db.getSettings();
+          final scanner = LibraryScanner(
+            db: db,
+            coverCacheDirPath: _ref.read(coverCacheDirProvider),
+          );
+          found += await scanner.scanRoot(
+            root,
+            cleanAlbumPrefixes: settings.cleanAlbumPrefixes,
+            forceFullRescan: forceFullRescan,
+            onProgress: (prog) => report(prog.booksFound, prog.currentPath),
+          );
+          final skipped = scanner.unreadableDirs;
+          if (skipped.isNotEmpty) {
+            fail(
+              root,
+              "Couldn't read everything in "
+              '${skipped.map(p.basename).join(', ')}. '
+              'Existing books there were left unchanged.',
+            );
+          }
+        } catch (e) {
+          vlog('scan', 'Scan of ${root.path} failed', e);
+          final reason = e is FileSystemException && e.osError == null
+              ? '${e.message}.'
+              : '$e';
+          fail(root, 'Scan failed: $reason');
+        }
       }
-
-      final settings = await db.getSettings();
-      final scanner = LibraryScanner(db: db, coverCacheDirPath: coverDir);
-
-      _ref.read(scanStatusProvider.notifier).setStatus(
-            ScanStatus(
-              isScanning: true,
-              currentLabel: 'Scanning ${root.label}...',
+      if (errors.isEmpty) {
+        final after = await _bookIdsIn(roots);
+        status.setStatus(
+          ScanStatus(
+            booksFound: found,
+            expectedBooks: before.isEmpty ? null : before.length,
+            recentBooks: recent,
+            result: ScanResult(
+              added: after.difference(before).length,
+              removed: before.difference(after).length,
+              total: after.length,
             ),
-          );
-
-      final count = await scanner.scanRoot(
-        root,
-        cleanAlbumPrefixes: settings.cleanAlbumPrefixes,
-        forceFullRescan: forceFullRescan,
-        onProgress: (prog) {
-          _ref.read(scanStatusProvider.notifier).setStatus(
-                ScanStatus(
-                  isScanning: true,
-                  booksFound: prog.booksFound,
-                  currentLabel: prog.currentPath,
-                ),
-              );
-        },
-      );
-      final skipped = scanner.unreadableDirs;
-      ok = skipped.isEmpty;
-      _ref.read(scanStatusProvider.notifier).setStatus(
-            ScanStatus(
-              isScanning: false,
-              booksFound: count,
-              currentLabel: 'Indexed $count audiobook${count == 1 ? '' : 's'}',
-              error: ok
-                  ? null
-                  : "Couldn't read everything in "
-                      '${skipped.map(p.basename).join(', ')}. '
-                      'Existing books there were left unchanged.',
-            ),
-          );
+          ),
+        );
+      }
     } catch (e) {
-      ok = false;
-      vlog('scan', 'Scan of ${root.path} failed', e);
-      final reason = e is FileSystemException && e.osError == null
-          ? '${e.message}.'
-          : '$e';
-      _ref.read(scanStatusProvider.notifier).setStatus(
-            ScanStatus(isScanning: false, error: 'Scan failed: $reason'),
-          );
+      vlog('scan', 'Scan failed', e);
+      errors.add('Scan failed: $e');
     } finally {
+      if (errors.isNotEmpty) {
+        status.setStatus(
+          ScanStatus(error: errors.join('\n'), errorAction: action),
+        );
+      }
       _activeScan = null;
       completer.complete();
     }
-    return ok;
+    return errors.isEmpty;
   }
 
-  Future<void> rescanAll({bool forceFullRescan = false}) async {
-    final db = _ref.read(vellumDatabaseProvider);
-    final roots = await db.getLibraryRoots();
-    final errors = <String>[];
-    for (final root in roots) {
-      final ok = await scanRoot(root, forceFullRescan: forceFullRescan);
-      if (!ok) {
-        // Keep the specific reason: the next root's scan overwrites the status.
-        final reason = _ref.read(scanStatusProvider).error ?? 'Scan failed';
-        errors.add(roots.length == 1 ? reason : '${root.label}: $reason');
-      }
-    }
-    if (errors.isNotEmpty) {
-      _ref.read(scanStatusProvider.notifier).setStatus(
-            ScanStatus(
-              isScanning: false,
-              error: errors.join('\n'),
-            ),
-          );
-    }
+  Future<bool> _canRead(LibraryRoot root) async {
+    final sampleFile = await _ref
+        .read(vellumDatabaseProvider)
+        .getSampleChapterPathForRoot(root.id);
+    return _ensurePermissions(probePath: sampleFile ?? root.path);
+  }
+
+  void dismissScanError() =>
+      _ref.read(scanStatusProvider.notifier).setStatus(const ScanStatus());
+
+  Future<void> openPermissionSettings() async {
+    dismissScanError();
+    await openAppSettings();
   }
 
   Future<void> removeLibraryRoot(String rootId) async {
