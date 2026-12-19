@@ -2,6 +2,8 @@ import { DurableObject } from 'cloudflare:workers';
 
 interface Env {
   ROOMS: DurableObjectNamespace<ListenRoom>;
+  /** Connection attempts per network address. Limit lives in wrangler.toml. */
+  CONNECT_LIMITER?: RateLimit;
 }
 
 interface RoomState {
@@ -33,6 +35,10 @@ interface ClientMeta {
   /** Socket was superseded by a newer connection with the same clientId. */
   replaced?: boolean;
   online?: boolean;
+  /** Messages this socket may still send right now; refills over time. */
+  tokens?: number;
+  /** Socket is being closed for flooding; ignore anything else it sends. */
+  limited?: boolean;
 }
 
 type PendingOfflineMap = Record<string, { name: string; joinedAt: number; deadlineMs: number }>;
@@ -44,11 +50,53 @@ const LIVENESS_TIMEOUT_MS = 30_000;
 /** How often the liveness sweep runs while any socket is connected. */
 const SWEEP_INTERVAL_MS = 10_000;
 
+// Abuse limits. A listener sends ~12 messages a minute plus one per tap, so
+// these sit far above real use. If one is ever hit by accident, the app
+// reconnects by itself within seconds and resyncs to the room.
+/** Messages a socket can send at once before the refill rate matters. */
+const MESSAGE_BURST = 300;
+/** Sustained messages per second: ~10x a normal listener. */
+const MESSAGE_REFILL_PER_SEC = 2;
+/** Real messages are under 2 KB. */
+const MAX_MESSAGE_CHARS = 16_384;
+const MAX_ROOM_SOCKETS = 100;
+const MAX_NAME_CHARS = 100;
+const MAX_CLIENT_ID_CHARS = 100;
+
 function normalizeRoomCode(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (cleaned.length < 4 || cleaned.length > 24) return null;
   return cleaned;
+}
+
+/**
+ * Whether this address may open another connection. Many people can share one
+ * address (households, mobile carriers), so the limit is deliberately high, and
+ * any doubt (no address, limiter unavailable) lets the connection through.
+ */
+async function mayConnect(request: Request, env: Env): Promise<boolean> {
+  const ip = request.headers.get('cf-connecting-ip');
+  if (!ip || !env.CONNECT_LIMITER) return true;
+  try {
+    return (await env.CONNECT_LIMITER.limit({ key: addressKey(ip) })).success;
+  } catch (e) {
+    console.warn('Connect limiter unavailable', e);
+    return true;
+  }
+}
+
+/** One IPv6 customer controls a whole /64, so count that rather than each address. */
+function addressKey(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  const [head, tail] = ip.split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const tailGroups = tail ? tail.split(':') : [];
+    while (groups.length + tailGroups.length < 8) groups.push('0');
+    groups.push(...tailGroups);
+  }
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':');
 }
 
 function escapeHtml(input: string): string {
@@ -118,6 +166,12 @@ export default {
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
         return new Response('Expected WebSocket upgrade', { status: 426 });
       }
+      if (!(await mayConnect(request, env))) {
+        return new Response('Too many connections, try again shortly', {
+          status: 429,
+          headers: { 'retry-after': '60' },
+        });
+      }
       const id = env.ROOMS.idFromName(code);
       const stub = env.ROOMS.get(id);
       return stub.fetch(request);
@@ -129,6 +183,9 @@ export default {
 
 export class ListenRoom extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
+    if (this.ctx.getWebSockets().length >= MAX_ROOM_SOCKETS) {
+      return new Response('Room is full', { status: 503 });
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
@@ -271,7 +328,38 @@ export class ListenRoom extends DurableObject<Env> {
   // Messages
   // ---------------------------------------------------------------------------
 
+  private refilledTokens(meta: ClientMeta | null, now: number): number {
+    const elapsedSec = Math.max(0, now - (meta?.lastSeenMs ?? now)) / 1000;
+    return Math.min(
+      MESSAGE_BURST,
+      (meta?.tokens ?? MESSAGE_BURST) + elapsedSec * MESSAGE_REFILL_PER_SEC,
+    );
+  }
+
   async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
+    const now = Date.now();
+    const current = this.meta(ws);
+    if (current?.limited) return;
+    const tokens = this.refilledTokens(current, now);
+    const size = typeof rawMessage === 'string' ? rawMessage.length : rawMessage.byteLength;
+    if (tokens < 1 || size > MAX_MESSAGE_CHARS) {
+      if (current) {
+        ws.serializeAttachment({ ...current, limited: true } satisfies ClientMeta);
+      }
+      console.warn(tokens < 1 ? 'Closed flooding socket' : 'Closed socket: oversized message');
+      this.closeQuietly(ws, 1008, 'Too many or too large messages');
+      return;
+    }
+
+    // Every message proves the socket is alive, and spends one token.
+    if (current && !current.left && !current.replaced) {
+      ws.serializeAttachment({
+        ...current,
+        lastSeenMs: now,
+        tokens: tokens - 1,
+      } satisfies ClientMeta);
+    }
+
     if (typeof rawMessage !== 'string') return;
     let msg: Record<string, unknown>;
     try {
@@ -280,14 +368,7 @@ export class ListenRoom extends DurableObject<Env> {
       return;
     }
 
-    const now = Date.now();
     const type = msg.type;
-
-    // Every message proves the socket is alive.
-    const current = this.meta(ws);
-    if (current && !current.left && !current.replaced) {
-      ws.serializeAttachment({ ...current, lastSeenMs: now } satisfies ClientMeta);
-    }
 
     if (type === 'ping') {
       this.send(ws, {
@@ -329,8 +410,9 @@ export class ListenRoom extends DurableObject<Env> {
 
   private async handleJoin(ws: WebSocket, msg: Record<string, unknown>, now: number): Promise<void> {
     const clientId = String(msg.clientId ?? '');
-    const name = String(msg.name ?? 'Listener').trim() || 'Listener';
-    if (!clientId) return;
+    const name =
+      String(msg.name ?? 'Listener').trim().slice(0, MAX_NAME_CHARS) || 'Listener';
+    if (!clientId || clientId.length > MAX_CLIENT_ID_CHARS) return;
 
     let state = (await this.ctx.storage.get<RoomState>('state')) ?? null;
     const incoming = msg.state as Partial<RoomState> | undefined;
@@ -371,6 +453,8 @@ export class ListenRoom extends DurableObject<Env> {
       name,
       joinedAt: graceEntry?.joinedAt ?? previousJoinedAt ?? now,
       lastSeenMs: now,
+      // Re-joining must not refill the allowance.
+      tokens: this.meta(ws)?.tokens,
     } satisfies ClientMeta);
 
     if (!state && canCreate) {

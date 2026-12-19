@@ -7,6 +7,17 @@ bindings = [
   { name = "ROOMS", class_name = "ListenRoom" }
 ]
 
+# Connection attempts per network address (see mayConnect in src/index.ts). One
+# struggling phone retries about 8 times a minute, and whole households or mobile
+# carriers can share an address, so keep this generous.
+[[ratelimits]]
+name = "CONNECT_LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 120
+  period = 60
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ListenRoom"]
