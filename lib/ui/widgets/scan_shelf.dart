@@ -4,7 +4,6 @@ import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/rustic.dart';
-import '../theme/vellum_theme.dart';
 
 /// A small wooden shelf of worn old books. Each new one drops into place with
 /// a puff of dust, and a gilt line along the plank shows progress.
@@ -176,6 +175,13 @@ class _ShelfPainter extends CustomPainter {
       _paintDust(canvas, i, x + width / 2, floor, landed);
     }
 
+    // A little wave runs along the shelf when the job is done.
+    final doneAt = state._doneAt;
+    if (doneAt != null && !still) {
+      final distance = (x - ((now - doneAt) * 110 - 25)) / 11;
+      lift += 4.5 * math.exp(-distance * distance);
+    }
+
     canvas.save();
     canvas.translate(x + width, floor - lift);
     canvas.rotate(lean);
@@ -186,41 +192,22 @@ class _ShelfPainter extends CustomPainter {
       topLeft: const Radius.circular(1.5),
       topRight: const Radius.circular(1.5),
     );
-    // Darker at the edges, so the spine looks rounded and worn.
+    // Just a little darker on the far side, so neighbors stand apart.
     canvas.drawRRect(
       shape,
       Paint()
         ..shader = LinearGradient(
           colors: [
+            binding,
+            binding,
             Color.lerp(binding, Colors.black, 0.4)!,
-            Color.lerp(binding, VellumPalette.textPrimary, 0.12)!,
-            Color.lerp(binding, Colors.black, 0.45)!,
           ],
-          stops: const [0, 0.4, 1],
+          stops: const [0, 0.6, 1],
         ).createShader(spine),
     );
     final gold = Paint()..color = gilt.withValues(alpha: 0.6);
-    for (final y in [-height + 3.5, -height + 5.5, -4.5]) {
-      canvas.drawRect(Rect.fromLTWH(-width + 1, y, width - 2, 0.8), gold);
-    }
-    if (i.isEven) {
-      // A title label.
-      canvas.drawRect(
-        Rect.fromLTWH(-width + 2, -height + 9, width - 4, 5),
-        Paint()..color = VellumPalette.textPrimary.withValues(alpha: 0.28),
-      );
-    }
-    // Lamplight passes over the spines when the job is done.
-    final doneAt = state._doneAt;
-    if (doneAt != null && !still) {
-      final distance = (x - ((now - doneAt) * 130 - 25)) / 9;
-      final glow = 0.35 * math.exp(-distance * distance);
-      if (glow > 0.01) {
-        canvas.drawRRect(
-          shape,
-          Paint()..color = const Color(0xFFFFE2B0).withValues(alpha: glow),
-        );
-      }
+    for (final y in [-height + 4, -5.0]) {
+      canvas.drawRect(Rect.fromLTWH(-width, y, width, 1), gold);
     }
     canvas.restore();
   }
