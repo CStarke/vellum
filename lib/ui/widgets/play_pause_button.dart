@@ -2,6 +2,8 @@ import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/rustic.dart';
+
 /// Play/Pause button with a rounded triangle-to-bars morph and
 /// circle-to-rounded-square shape transition.
 class PlayPauseButton extends StatefulWidget {
@@ -120,6 +122,17 @@ class _PlayPauseButtonState extends State<PlayPauseButton>
                     decoration: BoxDecoration(
                       color: accent,
                       borderRadius: BorderRadius.circular(radius),
+                      border: Border.all(
+                        color: brassRim(accent),
+                        width: widget.size * 0.02,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x80000000),
+                          blurRadius: 6,
+                          offset: Offset(0, 3),
+                        ),
+                      ],
                     ),
                     child: Center(
                       child: widget.isLoading

@@ -5,6 +5,7 @@ import '../../core/models/audiobook.dart';
 import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
@@ -56,24 +57,22 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
     );
     final isActiveBook = playbackInfo.activeBookId == details.book.id;
     final hasMiniPlayer = playbackInfo.activeBookId != null;
-    final listBottomPadding = hasMiniPlayer ? 104.0 : 32.0;
+    final listBottomPadding = hasMiniPlayer
+        ? MiniPlayerBar.clearance + MediaQuery.viewPaddingOf(context).bottom
+        : 32.0;
     final currentChapterId = isActiveBook
         ? playbackInfo.activeChapterId
-        : details.playbackState?.currentChapterId;
+        : details.hasStarted
+            ? details.playbackState?.currentChapterId
+            : null;
     final accent = Theme.of(context).colorScheme.primary;
-    final headerColor = Color.alphaBlend(
-      accent.withValues(alpha: 0.11),
-      VellumPalette.surfaceElevated,
-    );
-    final hasProgress = (details.playbackState?.globalPositionMs ?? 0) > 0;
+    final hasProgress = details.hasStarted;
 
     return DefaultTabController(
       length: 2,
       child: Scaffold(
         extendBody: true,
         appBar: AppBar(
-          backgroundColor: headerColor,
-          surfaceTintColor: Colors.transparent,
           actions: [
             IconButton(
               tooltip: 'Edit info',
@@ -85,9 +84,7 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
         body: NestedScrollView(
           headerSliverBuilder: (context, _) => [
             SliverToBoxAdapter(
-              child: ColoredBox(
-                color: headerColor,
-                child: Padding(
+              child: Padding(
                   padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
                   child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -100,7 +97,7 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
                           height: 120,
                           child: BookCover(
                             book: details.book,
-                            borderRadius: 14,
+                            borderRadius: vellumCornerRadius,
                             showShadow: true,
                           ),
                         ),
@@ -119,7 +116,7 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
                                     ),
                                     decoration: BoxDecoration(
                                       color: VellumPalette.surfaceElevated,
-                                      borderRadius: BorderRadius.circular(6),
+                                      borderRadius: BorderRadius.circular(vellumCornerRadius),
                                       border: Border.all(
                                         color: VellumPalette.hairline,
                                       ),
@@ -225,25 +222,15 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: details.progressFraction,
-                          minHeight: 4,
-                          backgroundColor: Colors.black.withValues(alpha: 0.28),
-                          valueColor: AlwaysStoppedAnimation<Color>(accent),
-                        ),
-                      ),
+                      GiltProgressBar(value: details.progressFraction, height: 4),
                     ],
                   ],
-                ),
                 ),
               ),
             ),
             SliverPersistentHeader(
               pinned: true,
               delegate: _TabHeaderDelegate(
-                headerColor: headerColor,
                 chapterCount: details.chapters.length,
                 bookmarkCount: details.bookmarks.length,
                 tabBar: TabBar(
@@ -265,11 +252,9 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
           ],
           body: TabBarView(
             children: [
-              ListView.separated(
+              ListView.builder(
                 padding: EdgeInsets.fromLTRB(16, 12, 16, listBottomPadding),
                 itemCount: details.chapters.length,
-                separatorBuilder: (_, _) =>
-                    const Divider(height: 1, color: VellumPalette.hairline),
                 itemBuilder: (context, index) {
                   final ch = details.chapters[index];
                   final isCurrent = ch.id == currentChapterId;
@@ -285,26 +270,16 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    title: Text(
-                      cleanChapterTitle(
+                    title: ContentsLine(
+                      title: cleanChapterTitle(
                         ch.title,
                         bookTitle: details.book.displayTitle,
                         rawAlbum: details.book.rawAlbum,
                       ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: isCurrent ? accent : VellumPalette.textPrimary,
-                        fontWeight:
-                            isCurrent ? FontWeight.w600 : FontWeight.normal,
-                      ),
-                    ),
-                    trailing: Text(
-                      ch.durationMs > 0 ? formatDuration(ch.durationMs) : '--:--',
-                      style: vellumTabularStyle.copyWith(
-                        color: VellumPalette.textSecondary,
-                        fontSize: 12.5,
-                      ),
+                      time: ch.durationMs > 0
+                          ? formatDuration(ch.durationMs)
+                          : '--:--',
+                      isCurrent: isCurrent,
                     ),
                     onTap: () => _openInPlayer(context, () async {
                       final handler = ref.read(audioHandlerProvider);
@@ -374,7 +349,7 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
                     return Container(
                       decoration: BoxDecoration(
                         color: VellumPalette.surface,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(vellumCornerRadius),
                         border: Border.all(color: VellumPalette.hairline),
                       ),
                       child: ListTile(
@@ -472,13 +447,11 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
 class _TabHeaderDelegate extends SliverPersistentHeaderDelegate {
   _TabHeaderDelegate({
     required this.tabBar,
-    required this.headerColor,
     required this.chapterCount,
     required this.bookmarkCount,
   });
 
   final TabBar tabBar;
-  final Color headerColor;
   final int chapterCount;
   final int bookmarkCount;
 
@@ -494,25 +467,21 @@ class _TabHeaderDelegate extends SliverPersistentHeaderDelegate {
     double shrinkOffset,
     bool overlapsContent,
   ) {
-    return ColoredBox(
-      color: VellumPalette.bg,
-      child: Container(
-        decoration: BoxDecoration(
-          color: headerColor,
-          borderRadius: const BorderRadius.vertical(
-            bottom: Radius.circular(22),
-          ),
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        // Solid, because the chapters scroll underneath.
+        color: VellumPalette.bg,
+        border: Border.symmetric(
+          horizontal: BorderSide(color: VellumPalette.hairline),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: tabBar,
       ),
+      child: tabBar,
     );
   }
 
   @override
   bool shouldRebuild(covariant _TabHeaderDelegate oldDelegate) {
-    return oldDelegate.headerColor != headerColor ||
-        oldDelegate.chapterCount != chapterCount ||
+    return oldDelegate.chapterCount != chapterCount ||
         oldDelegate.bookmarkCount != bookmarkCount;
   }
 }

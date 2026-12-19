@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
 import '../../core/utils/time_format.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import 'book_cover.dart';
 
@@ -39,11 +40,11 @@ class BookGridCard extends StatelessWidget {
     final accent = colorScheme.primary;
     final progress = details.progressFraction;
     final isSelected = selectionOrder != null;
-    final radius = compact ? 10.0 : 12.0;
+    const radius = vellumCornerRadius;
     final badgeInset = compact ? 6.0 : 8.0;
 
     return VellumNoSplashInkWell(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(vellumCornerRadius),
       onTap: onTap,
       onLongPress: onLongPress,
       child: Column(
@@ -93,15 +94,12 @@ class BookGridCard extends StatelessWidget {
                 ),
               if (progress > 0)
                 Positioned(
-                  left: 1,
-                  right: 1,
-                  bottom: 1,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
                   child: Opacity(
                     opacity: chromeOpacity,
-                    child: BookCoverProgressBar(
-                      progress: progress,
-                      borderRadius: radius - 1,
-                    ),
+                    child: BookCoverProgressBar(progress: progress),
                   ),
                 ),
             ],
@@ -185,10 +183,10 @@ class BookListTile extends StatelessWidget {
         color: (isSelected ? accent : VellumPalette.surface).withValues(
           alpha: (isSelected ? 0.10 : 1.0) * chromeOpacity,
         ),
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
       ),
       foregroundDecoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         border: Border.all(
           color: (isSelected ? accent : VellumPalette.hairline)
               .withValues(alpha: chromeOpacity),
@@ -196,7 +194,7 @@ class BookListTile extends StatelessWidget {
         ),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         onTap: onTap,
         onLongPress: onLongPress,
         child: Padding(
@@ -211,7 +209,7 @@ class BookListTile extends StatelessWidget {
                   opacity: hideCover
                       ? 0.0
                       : (fadeCoverWithChrome ? chromeOpacity : 1.0),
-                  child: BookCover(book: details.book, borderRadius: 9),
+                  child: BookCover(book: details.book),
                 ),
               ),
               const SizedBox(width: 12),
@@ -256,15 +254,7 @@ class BookListTile extends StatelessWidget {
                       ),
                       if (progress > 0) ...[
                         const SizedBox(height: 6),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(3),
-                          child: LinearProgressIndicator(
-                            value: progress,
-                            minHeight: 3,
-                            backgroundColor: VellumPalette.hairline,
-                            valueColor: AlwaysStoppedAnimation<Color>(accent),
-                          ),
-                        ),
+                        GiltProgressBar(value: progress),
                       ],
                     ],
                   ),
@@ -316,7 +306,7 @@ class BookSeriesBadge extends StatelessWidget {
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: VellumPalette.bg.withValues(alpha: 0.88),
-        borderRadius: BorderRadius.circular(size / 2),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: VellumPalette.hairline),
       ),
       child: Text(
@@ -332,30 +322,20 @@ class BookSeriesBadge extends StatelessWidget {
   }
 }
 
-/// Bottom edge progress indicator shared by [BookGridCard] and flying covers.
+/// Progress along the bottom edge of a cover, shared by [BookGridCard] and
+/// flying covers.
 class BookCoverProgressBar extends StatelessWidget {
-  const BookCoverProgressBar({
-    super.key,
-    required this.progress,
-    this.borderRadius = 11.0,
-  });
+  const BookCoverProgressBar({super.key, required this.progress});
 
   final double progress;
-  final double borderRadius;
 
   @override
   Widget build(BuildContext context) {
-    final accent = Theme.of(context).colorScheme.primary;
     return ClipRRect(
-      borderRadius: BorderRadius.vertical(
-        bottom: Radius.circular(borderRadius),
+      borderRadius: const BorderRadius.vertical(
+        bottom: Radius.circular(vellumCornerRadius),
       ),
-      child: LinearProgressIndicator(
-        value: progress,
-        minHeight: 3.5,
-        backgroundColor: Colors.black54,
-        valueColor: AlwaysStoppedAnimation<Color>(accent),
-      ),
+      child: GiltProgressBar(value: progress, height: 4),
     );
   }
 }
@@ -399,12 +379,6 @@ class _SelectionOrderBadge extends StatelessWidget {
     );
   }
 }
-
-double bookCoverRadiusForViewMode(String viewMode) => switch (viewMode) {
-      'list' => 9.0,
-      'grid3' => 10.0,
-      _ => 12.0,
-    };
 
 /// Returns the next view mode in the cycle: `grid` (2x) -> `grid3` (3x) -> `list`.
 String nextLibraryViewMode(String viewMode) => switch (viewMode) {

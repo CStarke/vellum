@@ -1,24 +1,15 @@
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
 import '../../core/utils/library_grouping.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import 'book_cover.dart';
 
-int _stableSeed(String value) {
-  var hash = 0x811c9dc5;
-  for (var i = 0; i < value.length; i++) {
-    hash ^= value.codeUnitAt(i);
-    hash = (hash * 0x01000193) & 0x7fffffff;
-  }
-  return hash;
-}
-
 /// Deterministic spine width (28–33dp) matching [BookSpineGraphic].
-double bookSpineWidthFor(Book book) => 28.0 + (_stableSeed(book.id) % 6);
+double bookSpineWidthFor(Book book) => 28.0 + (stableSeed(book.id) % 6);
 
 /// Folder-style bookshelf tile showing centered, upright book spines resting on
 /// a thick procedural wood-grain shelf plank with a centered collection title.
@@ -45,7 +36,7 @@ class ShelfFolderTile extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 24),
       child: VellumNoSplashInkWell(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         onTap: onTap,
         child: LayoutBuilder(
           builder: (context, constraints) {
@@ -104,7 +95,7 @@ class ShelfFolderTile extends StatelessWidget {
                   ),
                 ),
                 _WoodGrainShelfPlank(
-                  seed: _stableSeed(title),
+                  seed: stableSeed(title),
                   title: title,
                   bookCount: section.books.length,
                 ),
@@ -180,7 +171,7 @@ class BookSpineGraphic extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final seed = _stableSeed(details.book.id);
+    final seed = stableSeed(details.book.id);
     final width = overrideWidth ?? bookSpineWidthFor(details.book);
     final height = overrideHeight ?? (104.0 + ((seed >> 4) % 21)); // 104..124dp
     final rawPath = details.book.coverPath?.trim();
@@ -190,7 +181,12 @@ class BookSpineGraphic extends StatelessWidget {
     return Container(
       width: width,
       height: height,
-      decoration: _spineShellDecoration(shadowAlpha: 0.48 * overlayOpacity),
+      decoration: _spineShellDecoration(
+        // Plain binding shows while the artwork loads.
+        color: Color.lerp(leatherFor(details.book.id), Colors.black, 0.4)!
+            .withValues(alpha: overlayOpacity),
+        shadowAlpha: 0.48 * overlayOpacity,
+      ),
       clipBehavior: Clip.antiAlias,
       child: Opacity(
         opacity: overlayOpacity,
@@ -205,10 +201,10 @@ class BookSpineGraphic extends StatelessWidget {
                 cacheHeight: 384,
                 filterQuality: FilterQuality.medium,
                 errorBuilder: (_, _, _) =>
-                    _ClothSpineFallback(book: details.book, seed: seed),
+                    _ClothSpineFallback(book: details.book),
               )
             else
-              _ClothSpineFallback(book: details.book, seed: seed),
+              _ClothSpineFallback(book: details.book),
             const _SpineCylinderOverlay(highlightAlpha: 0.16, edgeShadowAlpha: 0.32),
             const _SpineBottomShadow(),
           ],
@@ -293,23 +289,14 @@ class _SpineBottomShadow extends StatelessWidget {
 }
 
 class _ClothSpineFallback extends StatelessWidget {
-  const _ClothSpineFallback({required this.book, required this.seed});
+  const _ClothSpineFallback({required this.book});
 
   final Book book;
-  final int seed;
-
-  static const _clothColors = [
-    Color(0xFF4B2B23),
-    Color(0xFF2B3B3A),
-    Color(0xFF333B4C),
-    Color(0xFF47372B),
-    Color(0xFF462F3F),
-    Color(0xFF374330),
-  ];
 
   @override
   Widget build(BuildContext context) {
-    final bg = _clothColors[seed % _clothColors.length];
+    final bg = Color.lerp(leatherFor(book.id), Colors.black, 0.12)!;
+    final gilt = giltFor(Theme.of(context).colorScheme.primary);
     final initial = bookInitialLetter(book);
 
     return ColoredBox(
@@ -320,7 +307,7 @@ class _ClothSpineFallback extends StatelessWidget {
           Container(
             height: 1.5,
             margin: const EdgeInsets.symmetric(horizontal: 4),
-            color: Colors.white.withValues(alpha: 0.22),
+            color: gilt.withValues(alpha: 0.6),
           ),
           const SizedBox(height: 6),
           Text(
@@ -328,14 +315,14 @@ class _ClothSpineFallback extends StatelessWidget {
             style: vellumSerifStyle.copyWith(
               fontSize: 12.5,
               fontWeight: FontWeight.w700,
-              color: VellumPalette.textPrimary.withValues(alpha: 0.85),
+              color: gilt,
             ),
           ),
           const Spacer(),
           Container(
             height: 1.5,
             margin: const EdgeInsets.symmetric(horizontal: 4),
-            color: Colors.white.withValues(alpha: 0.16),
+            color: gilt.withValues(alpha: 0.5),
           ),
           const SizedBox(height: 8),
         ],
@@ -352,7 +339,7 @@ class _OverflowSpineBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
-    final foil = Color.lerp(const Color(0xFFD6B57A), accent, 0.35)!;
+    final foil = giltFor(accent);
 
     return Container(
       width: 28,
@@ -457,7 +444,7 @@ class _WoodGrainShelfPlank extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: CustomPaint(
-        painter: _WoodGrainPlankPainter(seed: seed),
+        painter: WoodPlankPainter(seed: seed),
         child: Stack(
           children: [
             Positioned.fill(
@@ -514,98 +501,6 @@ class _WoodGrainShelfPlank extends StatelessWidget {
   }
 }
 
-class _WoodGrainPlankPainter extends CustomPainter {
-  const _WoodGrainPlankPainter({required this.seed});
-
-  final int seed;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final faceRect = Offset.zero & size;
-
-    // Solid walnut wood plank face.
-    final facePaint = Paint()
-      ..shader = const LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Color(0xFF5A4232),
-          Color(0xFF3E2C21),
-          Color(0xFF2F2017),
-          Color(0xFF1E140E),
-        ],
-        stops: [0.0, 0.16, 0.74, 1.0],
-      ).createShader(faceRect);
-    canvas.drawRect(faceRect, facePaint);
-
-    // Procedural organic wood-grain fibers & subtle knot across the plank face.
-    canvas.save();
-    canvas.clipRect(faceRect);
-
-    final rng = math.Random(seed);
-    final phase = rng.nextDouble() * math.pi * 2;
-    const grainLines = 12;
-    final grainStepY = (faceRect.height - 4.0) / grainLines;
-
-    for (var i = 0; i < grainLines; i++) {
-      final isLight = i % 3 == 0;
-      final baseY = 2.5 + (i * grainStepY);
-      final amp = 0.75 + rng.nextDouble() * 1.25;
-      final freq = 0.015 + rng.nextDouble() * 0.014;
-      final pOffset = phase + i * 0.9;
-
-      final path = Path()..moveTo(0, baseY);
-      const step = 18.0;
-      for (var x = step; x <= size.width + step; x += step) {
-        final y = baseY +
-            math.sin(x * freq + pOffset) * amp +
-            math.cos(x * freq * 0.45 + pOffset * 1.3) * (amp * 0.45);
-        path.lineTo(x, y);
-      }
-
-      canvas.drawPath(
-        path,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.7 + (i % 2) * 0.55
-          ..color = isLight
-              ? const Color(0xFF6B4F3D).withValues(alpha: 0.24)
-              : const Color(0xFF19100B).withValues(alpha: 0.36),
-      );
-    }
-
-    // Subtle wood knot ring.
-    final knotX = size.width * (0.16 + rng.nextDouble() * 0.68);
-    final knotY = faceRect.height * (0.35 + rng.nextDouble() * 0.32);
-    for (var ring = 0; ring < 3; ring++) {
-      final rx = 9.0 + ring * 5.5;
-      final ry = 2.4 + ring * 1.5;
-      canvas.drawOval(
-        Rect.fromCenter(center: Offset(knotX, knotY), width: rx * 2, height: ry * 2),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.85
-          ..color = const Color(0xFF1A110B).withValues(alpha: 0.34 - ring * 0.08),
-      );
-    }
-
-    canvas.restore();
-
-    // Subtle top edge highlight where spines sit flush.
-    canvas.drawLine(
-      const Offset(0, 0.5),
-      Offset(size.width, 0.5),
-      Paint()
-        ..color = const Color(0xFF6E5340).withValues(alpha: 0.5)
-        ..strokeWidth = 1,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _WoodGrainPlankPainter oldDelegate) =>
-      oldDelegate.seed != seed;
-}
-
 /// Compact count badge displayed in the top-right corner of [StackFolderCard].
 class StackCountBadge extends StatelessWidget {
   const StackCountBadge({super.key, required this.count});
@@ -618,7 +513,7 @@ class StackCountBadge extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
       decoration: BoxDecoration(
         color: VellumPalette.bg.withValues(alpha: 0.88),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         border: Border.all(color: VellumPalette.hairline),
       ),
       child: Text(
@@ -667,7 +562,7 @@ class StackFolderCard extends StatelessWidget {
     }
 
     return VellumNoSplashInkWell(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(vellumCornerRadius),
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -702,7 +597,7 @@ class StackFolderCard extends StatelessWidget {
                         key: itemKeyFor?.call(books.first.book.id),
                         child: DecoratedBox(
                           decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(vellumCornerRadius),
                             boxShadow: [
                               BoxShadow(
                                 color: Colors.black.withValues(alpha: 0.52),
@@ -713,7 +608,7 @@ class StackFolderCard extends StatelessWidget {
                           ),
                           child: BookCover(
                             book: books.first.book,
-                            borderRadius: 12,
+                            borderRadius: vellumCornerRadius,
                           ),
                         ),
                       ),
@@ -773,7 +668,7 @@ class StackFolderCard extends StatelessWidget {
             key: itemKeyFor?.call(book.id),
             child: Transform.rotate(
               angle: angle,
-              child: BookCover(book: book, borderRadius: 11),
+              child: BookCover(book: book, borderRadius: vellumCornerRadius),
             ),
           ),
         ),

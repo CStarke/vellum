@@ -1,23 +1,26 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'inset_focus_border.dart';
+import 'library_card_border.dart';
+import 'rustic.dart';
 
 class VellumPalette {
-  static const Color bg = Color(0xFF14110F);
-  static const Color surface = Color(0xFF1E1916);
-  static const Color surfaceElevated = Color(0xFF28211C);
-  static const Color hairline = Color(0xFF362D27);
-  static const Color textPrimary = Color(0xFFEFE8DC);
-  static const Color textSecondary = Color(0xFFA89C8E);
-  static const Color textMuted = Color(0xFF756A5E);
+  static const Color bg = Color(0xFF1A130E);
+  static const Color surface = Color(0xFF241B15);
+  static const Color surfaceElevated = Color(0xFF2D221A);
+  static const Color hairline = Color(0xFF46362A);
+  static const Color textPrimary = Color(0xFFEDE3D0);
+  static const Color textSecondary = Color(0xFFB3A28C);
+  static const Color textMuted = Color(0xFF857562);
 
+  /// Aged brass, terracotta, moss, verdigris, slate ink and mulberry. The keys
+  /// are saved in settings, so they keep their first names.
   static const Map<String, Color> accents = {
-    'amber': Color(0xFFD49B54),
-    'clay': Color(0xFFC97355),
-    'sage': Color(0xFF8EA887),
-    'teal': Color(0xFF7AA3A1),
-    'slate': Color(0xFF839AB0),
-    'plum': Color(0xFFB5889B),
+    'amber': Color(0xFFC8994F),
+    'clay': Color(0xFFB86B4D),
+    'sage': Color(0xFF8F9D6C),
+    'teal': Color(0xFF71A08E),
+    'slate': Color(0xFF8292A3),
+    'plum': Color(0xFFA87788),
   };
 
   static String normalizeAccentKey(String key) {
@@ -44,9 +47,8 @@ ThemeData buildVellumTheme(String accentPreset) {
     outline: VellumPalette.hairline,
   );
 
-  final fieldBorder = InsetFocusBorder(
-    borderRadius: BorderRadius.circular(10),
-    borderSide: const BorderSide(color: VellumPalette.hairline),
+  const fieldBorder = LibraryCardBorder(
+    borderSide: BorderSide(color: VellumPalette.textMuted),
   );
   return ThemeData(
     useMaterial3: true,
@@ -58,24 +60,37 @@ ThemeData buildVellumTheme(String accentPreset) {
     dividerColor: VellumPalette.hairline,
     appBarTheme: const AppBarTheme(
       backgroundColor: VellumPalette.bg,
+      surfaceTintColor: Colors.transparent,
       foregroundColor: VellumPalette.textPrimary,
       elevation: 0,
       scrolledUnderElevation: 0,
       centerTitle: false,
     ),
-    bottomSheetTheme: const BottomSheetThemeData(
+    bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: VellumPalette.surface,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
+      shape: BookplateBorder(gilt: accent, radius: 8, isSheet: true),
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: VellumPalette.surfaceElevated,
       surfaceTintColor: Colors.transparent,
+      shape: BookplateBorder(gilt: accent),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: VellumPalette.surfaceElevated,
+      surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         side: const BorderSide(color: VellumPalette.hairline),
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: ButtonStyle(
+        side: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? BorderSide.none
+              : BorderSide(color: brassRim(accent)),
+        ),
       ),
     ),
     sliderTheme: SliderThemeData(
@@ -83,23 +98,22 @@ ThemeData buildVellumTheme(String accentPreset) {
       inactiveTrackColor: VellumPalette.hairline,
       thumbColor: accent,
       overlayColor: accent.withValues(alpha: 0.16),
-      trackHeight: 3.5,
-      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
+      trackHeight: 5,
+      trackShape: const GrooveSliderTrackShape(),
+      thumbShape: const BrassKnobShape(),
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: VellumPalette.surfaceElevated,
       contentTextStyle: const TextStyle(color: VellumPalette.textPrimary),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         side: const BorderSide(color: VellumPalette.hairline),
       ),
       behavior: SnackBarBehavior.floating,
     ),
     inputDecorationTheme: InputDecorationTheme(
-      filled: true,
-      fillColor: VellumPalette.bg,
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 14),
       labelStyle: const TextStyle(color: VellumPalette.textSecondary),
       hintStyle: const TextStyle(color: VellumPalette.textMuted, fontSize: 13),
       border: fieldBorder,

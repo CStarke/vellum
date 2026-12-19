@@ -12,8 +12,9 @@ A local-first, warm dark minimalist audiobook player for **Android** and **Windo
 - **Target platforms:**
   - **Primary:** Android + Windows.
   - **Future:** iOS validation (keep codebase compatible; no Mac desktop build needed).
-- **Aesthetic:** Minimalist warm dark palette ("Vellum") with all-serif typography:
-  - Backgrounds `#14110F`, `#1E1916`, `#28211C`; primary text `#EFE8DC`; secondary text `#A89C8E`; selectable warm accents (`amber` `#D49B54`, `terracotta` `#C97355`, `sage` `#8EA887`).
+- **Aesthetic:** An old private library, kept quiet: warm flat browns, with wood, leather, brass and thin gilt rules used sparingly, and all-serif typography:
+  - Colors live in `VellumPalette`: background `#1A130E`, cards `#241B15` / `#2D221A`, text `#EDE3D0` / `#B3A28C`, and six aged accents (`amber` `#C8994F` by default).
+  - No background textures, button gradients, or bright boxes that pull the eye from the covers. Wood grain appears only on shelves and the mini player ledge.
   - Typography: `ZillaSlab` globally + `vellumTabularStyle` for timestamps/durations/numeric fields, `JosefinSlab` for display headers (`vellumDisplayStyle` / `vellumDisplayTabularStyle`).
 - **Scope & UX rules established with the user:**
   - **Non-destructive local-first library:** Vellum **never** edits audio files on disk. `books.raw_album` stores the original tag verbatim while `parseBookTitle()` in `lib/core/utils/title_cleaner.dart` derives `displayTitle`, `seriesName`, and `seriesIndex`, editable in-app without modifying files.
@@ -50,7 +51,7 @@ A local-first, warm dark minimalist audiobook player for **Android** and **Windo
   - `group_listen_controller.dart` — WebSocket client (`pingInterval: 10s`), app-level ping every 10s carrying `lastSeq` (relay resends missed state), `18s` pong/ack watchdog, 10s welcome timeout, serialized message handling, verify-before-reconnect on network change/resume, `seq` rebasing on room reset, interruption hold catch-up, leave-on-swipe-away, and 2-hour paused idle wake-lock sleep cap. The room is the source of truth: offline local changes are not sent and reconnecting syncs the listener to the party.
   - `party_keepalive_bridge.dart` — Platform-channel bridge (`dev.vellum.vellum/party_keepalive`) with no-op test implementation.
 - `lib/state/vellum_providers.dart` — Riverpod 3.x providers + `LibraryController` (SAF URI mapping, permissions, scan, metadata/bookmark CRUD).
-- `lib/ui/` — `theme/vellum_theme.dart`, screens (`library_screen.dart`, `book_detail_screen.dart`, `now_playing_screen.dart`, `settings_screen.dart`), and sheets/widgets (`mini_player_bar.dart`, `playback_speed_sheet.dart`, `sleep_timer_sheet.dart`, `bookmark_sheet.dart`, `group_listen_sheet.dart`, `collection_folders.dart`, `folder_flight_overlay.dart`, `batch_edit_books_dialog.dart`, etc.).
+- `lib/ui/` — `theme/vellum_theme.dart`, `theme/rustic.dart` (shared frames, headings, wood, leather and brass; `tool/make_textures.py` draws the leather), screens (`library_screen.dart`, `book_detail_screen.dart`, `now_playing_screen.dart`, `settings_screen.dart`), and sheets/widgets (`mini_player_bar.dart`, `playback_speed_sheet.dart`, `sleep_timer_sheet.dart`, `bookmark_sheet.dart`, `group_listen_sheet.dart`, `collection_folders.dart`, `folder_flight_overlay.dart`, `batch_edit_books_dialog.dart`, etc.).
 - `android/app/src/main/`:
   - `AndroidManifest.xml`, `res/raw/keep.xml` (critical R8 keep rules for `ic_notification`, `ic_media_replay`, `ic_media_forward_arrow`, `audio_service_*`), `res/xml/automotive_app_desc.xml`.
   - `kotlin/dev/vellum/vellum/` — `MainActivity.kt`, `CoverArtProvider.kt`, `PartyKeepaliveController.kt` (partial `WakeLock` + `WifiLock` + debounced `ConnectivityManager.NetworkCallback` held for the whole party; no separate foreground service).

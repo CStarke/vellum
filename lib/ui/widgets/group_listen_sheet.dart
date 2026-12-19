@@ -10,6 +10,7 @@ import '../../core/utils/debug_log.dart';
 import '../../features/group_listen/group_listen_controller.dart';
 import '../../features/group_listen/sync_protocol.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 
 Future<void> showGroupListenSheet(
@@ -358,15 +359,7 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  code,
-                  style: vellumDisplayStyle.copyWith(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 3,
-                    color: accent,
-                  ),
-                ),
+                child: _StampedCode(code: code, ink: accent),
               ),
             ),
             IconButton(
@@ -498,6 +491,63 @@ class _RoomCodeFormatter extends TextInputFormatter {
   }
 }
 
+/// The room code, as if rubber-stamped a little crooked.
+class _StampedCode extends StatelessWidget {
+  const _StampedCode({required this.code, required this.ink});
+
+  final String code;
+  final Color ink;
+
+  @override
+  Widget build(BuildContext context) {
+    final line = ink.withValues(alpha: 0.8);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      child: Transform.rotate(
+        angle: -0.025,
+        // Ink that didn't take evenly.
+        child: ShaderMask(
+          blendMode: BlendMode.modulate,
+          shaderCallback: (bounds) => const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFFFFFFFF),
+              Color(0xB8FFFFFF),
+              Color(0xFFFFFFFF),
+              Color(0xA6FFFFFF),
+            ],
+            stops: [0, 0.35, 0.6, 1],
+          ).createShader(bounds),
+          child: Container(
+            padding: const EdgeInsets.all(2.5),
+            decoration: BoxDecoration(
+              border: Border.all(color: line, width: 2),
+              borderRadius: BorderRadius.circular(vellumCornerRadius),
+            ),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(12, 5, 9, 3),
+              decoration: BoxDecoration(
+                border: Border.all(color: line, width: 0.8),
+                borderRadius: BorderRadius.circular(2),
+              ),
+              child: Text(
+                code,
+                style: vellumDisplayStyle.copyWith(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 3,
+                  color: ink,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _StatusBadge extends StatelessWidget {
   const _StatusBadge({required this.status, required this.accent});
 
@@ -517,7 +567,7 @@ class _StatusBadge extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         border: Border.all(color: color.withValues(alpha: 0.45)),
       ),
       child: Text(
@@ -549,7 +599,7 @@ class _BannerBox extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         border: Border.all(color: color.withValues(alpha: 0.45)),
       ),
       child: Row(
@@ -616,14 +666,14 @@ class _BookMatchPickerSheet extends StatelessWidget {
                     final selected = book.id == selectedBookId;
                     return InkWell(
                       onTap: () => Navigator.of(ctx).pop(item.book),
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(vellumCornerRadius),
                       child: Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: selected
                               ? accent.withValues(alpha: 0.14)
                               : VellumPalette.surfaceElevated,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(vellumCornerRadius),
                           border: Border.all(
                             color: selected ? accent : VellumPalette.hairline,
                           ),

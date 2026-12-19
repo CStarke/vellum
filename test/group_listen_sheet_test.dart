@@ -7,7 +7,7 @@ import 'package:vellum/features/group_listen/group_listen_controller.dart';
 import 'package:vellum/features/group_listen/sync_protocol.dart';
 import 'package:vellum/features/player/vellum_audio_handler.dart';
 import 'package:vellum/state/vellum_providers.dart';
-import 'package:vellum/ui/theme/inset_focus_border.dart';
+import 'package:vellum/ui/theme/library_card_border.dart';
 import 'package:vellum/ui/theme/vellum_theme.dart';
 import 'package:vellum/ui/widgets/group_listen_sheet.dart';
 
@@ -131,8 +131,8 @@ void main() {
     expect(tester.getRect(box), before);
 
     final theme = buildVellumTheme('amber').inputDecorationTheme;
-    final resting = theme.enabledBorder! as InsetFocusBorder;
-    final focused = theme.focusedBorder! as InsetFocusBorder;
+    final resting = theme.enabledBorder! as LibraryCardBorder;
+    final focused = theme.focusedBorder! as LibraryCardBorder;
     expect(focused.borderSide, resting.borderSide);
     expect(resting.highlight, BorderSide.none);
     expect(focused.highlight.width, 1.5);

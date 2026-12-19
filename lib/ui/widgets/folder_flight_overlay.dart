@@ -4,6 +4,7 @@ import 'dart:ui' show lerpDouble;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
+import '../theme/rustic.dart';
 import 'book_cover.dart';
 import 'collection_folders.dart';
 import 'library_book_tiles.dart';
@@ -139,15 +140,12 @@ class FolderFlightOverlay extends StatelessWidget {
         ),
       if (progressValue > 0)
         Positioned(
-          left: 1,
-          right: 1,
-          bottom: 1,
+          left: 0,
+          right: 0,
+          bottom: 0,
           child: Opacity(
             opacity: chromeOpacity,
-            child: BookCoverProgressBar(
-              progress: progressValue,
-              borderRadius: endCornerRadius - 1,
-            ),
+            child: BookCoverProgressBar(progress: progressValue),
           ),
         ),
     ];
@@ -229,7 +227,7 @@ class FolderFlightOverlay extends StatelessWidget {
     }
 
     final radius = lerpDouble(
-      lerpDouble(3.5, 11.0, beat1T)!,
+      lerpDouble(3.5, vellumCornerRadius, beat1T)!,
       endCornerRadius,
       flyT,
     )!;
@@ -294,7 +292,7 @@ class FolderFlightOverlay extends StatelessWidget {
           )!;
 
     final radius = lerpDouble(
-      item.index == 0 ? 12.0 : 11.0,
+      vellumCornerRadius,
       endCornerRadius,
       flyT,
     )!;

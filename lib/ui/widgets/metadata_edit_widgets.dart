@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 
 /// Tappable cover for the single-book and batch edit dialogs. Sized to stand
@@ -78,7 +79,7 @@ class VellumCoverTile extends StatelessWidget {
               color: VellumPalette.bg,
               clipBehavior: Clip.antiAlias,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(vellumCornerRadius),
                 side: const BorderSide(color: VellumPalette.hairline),
               ),
               child: InkWell(
@@ -111,7 +112,7 @@ class VellumCoverTile extends StatelessWidget {
                 ),
                 icon: DecoratedBox(
                   decoration: const BoxDecoration(
-                    color: Color(0xCC14110F),
+                    color: Color(0xCC1A130E),
                     shape: BoxShape.circle,
                   ),
                   child: Padding(

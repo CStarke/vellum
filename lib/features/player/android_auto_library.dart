@@ -373,7 +373,7 @@ class AndroidAutoLibrary {
   MediaItem _bookToMediaItem(BookWithDetails details) {
     final book = details.book;
     final totalMs = details.effectiveTotalDurationMs;
-    final progressText = details.globalPositionMs > 0 && totalMs > 0
+    final progressText = details.hasStarted && totalMs > 0
         ? formatHumanRemaining(details.remainingMs)
         : null;
     final series = _seriesLabel(book);

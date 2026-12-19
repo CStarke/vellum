@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/audiobook.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import 'edit_book_info_dialog.dart';
 import 'metadata_edit_widgets.dart';
@@ -340,7 +341,7 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
             color: VellumPalette.bg,
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(vellumCornerRadius),
               side: const BorderSide(color: VellumPalette.hairline),
             ),
             child: ReorderableListView.builder(
@@ -502,7 +503,7 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
               const SizedBox(height: 4),
               MergeSemantics(
                 child: InkWell(
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(vellumCornerRadius),
                   onTap: () => setState(() => _autoNumber = !_autoNumber),
                   child: Row(
                     children: [

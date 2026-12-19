@@ -543,13 +543,24 @@ class BookWithDetails {
 
   int get globalPositionMs => playbackState?.globalPositionMs ?? 0;
 
+  /// Stopping this close to the start still counts as not having started.
+  static const int startGraceMs = 5000;
+
+  /// Whether to show any progress. The exact position is kept either way.
+  bool get hasStarted =>
+      globalPositionMs > startGraceMs ||
+      (globalPositionMs > 0 && (playbackState?.isFinished ?? false));
+
   double get progressFraction {
     final total = effectiveTotalDurationMs;
-    if (total <= 0) return 0;
+    if (total <= 0 || !hasStarted) return 0;
     return (globalPositionMs / total).clamp(0.0, 1.0);
   }
 
-  int get remainingMs => math.max(0, effectiveTotalDurationMs - globalPositionMs);
+  int get remainingMs => math.max(
+        0,
+        effectiveTotalDurationMs - (hasStarted ? globalPositionMs : 0),
+      );
 
   Chapter? get currentChapter {
     if (chapters.isEmpty) return null;

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/debug_log.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/backup_settings_card.dart';
 import '../widgets/skip_arrow_icon.dart';
@@ -64,7 +65,7 @@ class SettingsScreen extends ConsumerWidget {
                 else
                   for (var i = 0; i < roots.length; i++) ...[
                     if (i > 0)
-                      const Divider(height: 1, color: VellumPalette.hairline),
+                      const Divider(height: 1, indent: 5, endIndent: 5, color: VellumPalette.hairline),
                     ListTile(
                       leading: Icon(Icons.folder_rounded, color: accent),
                       title: Text(roots[i].label),
@@ -85,7 +86,7 @@ class SettingsScreen extends ConsumerWidget {
                       ),
                     ),
                   ],
-                const Divider(height: 1, color: VellumPalette.hairline),
+                const Divider(height: 1, indent: 5, endIndent: 5, color: VellumPalette.hairline),
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: Row(
@@ -124,7 +125,7 @@ class SettingsScreen extends ConsumerWidget {
                     ],
                   ),
                 ),
-                const Divider(height: 1, color: VellumPalette.hairline),
+                const Divider(height: 1, indent: 5, endIndent: 5, color: VellumPalette.hairline),
                 SwitchListTile(
                   contentPadding: const EdgeInsets.fromLTRB(16, 6, 12, 10),
                   title: const Text('Clean series prefixes in titles'),
@@ -218,7 +219,7 @@ class SettingsScreen extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const BackupSettingsButtons(),
-                const Divider(height: 1, color: VellumPalette.hairline),
+                const Divider(height: 1, indent: 5, endIndent: 5, color: VellumPalette.hairline),
                 CardActionButton(
                   icon: Icons.bug_report_outlined,
                   label: 'Copy debug log',
@@ -259,10 +260,7 @@ class _SettingsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Material(
       color: VellumPalette.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: const BorderSide(color: VellumPalette.hairline),
-      ),
+      shape: BookplateBorder(gilt: Theme.of(context).colorScheme.primary),
       clipBehavior: Clip.antiAlias,
       child: padding != null ? Padding(padding: padding!, child: child) : child,
     );
@@ -278,15 +276,7 @@ class _SectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.only(left: 4, bottom: 8),
-      child: Text(
-        title,
-        style: vellumDisplayStyle.copyWith(
-          color: VellumPalette.textMuted,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 1.3,
-        ),
-      ),
+      child: GiltHeading(title),
     );
   }
 }

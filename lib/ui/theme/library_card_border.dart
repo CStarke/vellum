@@ -1,9 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
-/// An outline whose focus highlight is a second line just inside the resting
-/// one, so a text field looks the same size whether or not it is selected.
-class InsetFocusBorder extends OutlineInputBorder {
-  const InsetFocusBorder({
+/// A single ruled line to write on, as on a library card. The focus highlight
+/// is a second line just above the resting one, so a text field stays the same
+/// size whether or not it is selected.
+class LibraryCardBorder extends OutlineInputBorder {
+  const LibraryCardBorder({
     super.borderSide,
     super.borderRadius,
     super.gapPadding,
@@ -13,13 +14,13 @@ class InsetFocusBorder extends OutlineInputBorder {
   final BorderSide highlight;
 
   @override
-  InsetFocusBorder copyWith({
+  LibraryCardBorder copyWith({
     BorderSide? borderSide,
     BorderRadius? borderRadius,
     double? gapPadding,
     BorderSide? highlight,
   }) {
-    return InsetFocusBorder(
+    return LibraryCardBorder(
       borderSide: borderSide ?? this.borderSide,
       borderRadius: borderRadius ?? this.borderRadius,
       gapPadding: gapPadding ?? this.gapPadding,
@@ -28,19 +29,19 @@ class InsetFocusBorder extends OutlineInputBorder {
   }
 
   @override
-  InsetFocusBorder scale(double t) => InsetFocusBorder(
+  LibraryCardBorder scale(double t) => LibraryCardBorder(
         borderSide: borderSide.scale(t),
         borderRadius: borderRadius * t,
         gapPadding: gapPadding * t,
         highlight: highlight.scale(t),
       );
 
-  static InsetFocusBorder _lerp(
-    InsetFocusBorder a,
-    InsetFocusBorder b,
+  static LibraryCardBorder _lerp(
+    LibraryCardBorder a,
+    LibraryCardBorder b,
     double t,
   ) {
-    return InsetFocusBorder(
+    return LibraryCardBorder(
       borderSide: BorderSide.lerp(a.borderSide, b.borderSide, t),
       borderRadius: BorderRadius.lerp(a.borderRadius, b.borderRadius, t)!,
       gapPadding: b.gapPadding,
@@ -50,11 +51,11 @@ class InsetFocusBorder extends OutlineInputBorder {
 
   @override
   ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
-      a is InsetFocusBorder ? _lerp(a, this, t) : super.lerpFrom(a, t);
+      a is LibraryCardBorder ? _lerp(a, this, t) : super.lerpFrom(a, t);
 
   @override
   ShapeBorder? lerpTo(ShapeBorder? b, double t) =>
-      b is InsetFocusBorder ? _lerp(this, b, t) : super.lerpTo(b, t);
+      b is LibraryCardBorder ? _lerp(this, b, t) : super.lerpTo(b, t);
 
   @override
   void paint(
@@ -65,34 +66,22 @@ class InsetFocusBorder extends OutlineInputBorder {
     double gapPercentage = 0.0,
     TextDirection? textDirection,
   }) {
-    super.paint(
-      canvas,
-      rect,
-      gapStart: gapStart,
-      gapExtent: gapExtent,
-      gapPercentage: gapPercentage,
-      textDirection: textDirection,
-    );
-    if (highlight.style == BorderStyle.none || highlight.width == 0) return;
-    final inset = borderSide.width;
-    OutlineInputBorder(
-      borderSide: highlight,
-      borderRadius: borderRadius - BorderRadius.circular(inset),
-      gapPadding: gapPadding,
-    ).paint(
-      canvas,
-      rect.deflate(inset),
-      gapStart: gapStart,
-      gapExtent: gapExtent,
-      gapPercentage: gapPercentage,
-      textDirection: textDirection,
-    );
+    void rule(BorderSide side, double bottom) {
+      if (side.style == BorderStyle.none || side.width == 0) return;
+      canvas.drawRect(
+        Rect.fromLTRB(rect.left, bottom - side.width, rect.right, bottom),
+        Paint()..color = side.color,
+      );
+    }
+
+    rule(borderSide, rect.bottom);
+    rule(highlight, rect.bottom - borderSide.width);
   }
 
   @override
   bool operator ==(Object other) =>
       super == other &&
-      other is InsetFocusBorder &&
+      other is LibraryCardBorder &&
       other.highlight == highlight;
 
   @override

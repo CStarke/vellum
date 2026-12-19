@@ -10,6 +10,7 @@ import '../../features/group_listen/group_listen_controller.dart';
 import '../../features/player/sleep_timer.dart';
 import '../../features/player/vellum_audio_handler.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
@@ -196,10 +197,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
             );
           },
           child: Scaffold(
-            backgroundColor: VellumPalette.bg,
             appBar: AppBar(
-              backgroundColor: VellumPalette.bg,
-              surfaceTintColor: Colors.transparent,
               leading: IconButton(
                 icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
                 onPressed: () => Navigator.of(context).pop(),
@@ -266,7 +264,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                       ),
                         child: BookCover(
                           book: book,
-                          borderRadius: 18,
+                          borderRadius: 5,
                           showShadow: true,
                         ),
                       );
@@ -309,34 +307,22 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                   ),
                                   const SizedBox(height: 10),
                                   if (chapter != null)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 5,
+                                    Text(
+                                      formatChapterBadgeTitle(
+                                        chapterIndex:
+                                            snap.currentChapterIndex,
+                                        rawTitle: chapter.title,
+                                        totalChapters:
+                                            bookDetails.chapters.length,
+                                        bookTitle: book.displayTitle,
+                                        rawAlbum: book.rawAlbum,
                                       ),
-                                      decoration: BoxDecoration(
-                                        color: VellumPalette.surface,
-                                        borderRadius: BorderRadius.circular(20),
-                                        border: Border.all(
-                                          color: VellumPalette.hairline,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        formatChapterBadgeTitle(
-                                          chapterIndex:
-                                              snap.currentChapterIndex,
-                                          rawTitle: chapter.title,
-                                          totalChapters:
-                                              bookDetails.chapters.length,
-                                          bookTitle: book.displayTitle,
-                                          rawAlbum: book.rawAlbum,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: VellumPalette.textSecondary,
-                                          fontSize: 12.5,
-                                        ),
+                                      textAlign: TextAlign.center,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: VellumPalette.textSecondary,
+                                        fontSize: 13,
                                       ),
                                     ),
                                   const SizedBox(height: 18),
@@ -561,7 +547,6 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                           alignment: Alignment.centerRight,
                                           child: _PlaybackSpeedPill(
                                             speed: snap.playbackSpeed,
-                                            accent: accent,
                                             onTap: () => showPlaybackSpeedSheet(
                                               context,
                                             ),
@@ -574,7 +559,6 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                                           alignment: Alignment.centerLeft,
                                           child: _SleepTimerPill(
                                             sleepTimer: sleepTimer,
-                                            accent: accent,
                                             onTap: () => showSleepTimerSheet(
                                               context,
                                               hasChapter: chapter != null,
@@ -663,18 +647,16 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                 ),
               ),
             ),
-            const Divider(height: 1, color: VellumPalette.hairline),
+            const Divider(height: 1, indent: 5, endIndent: 5, color: VellumPalette.hairline),
             Expanded(
               child: Consumer(
                 builder: (context, sheetRef, _) {
                   final liveSnap =
                       sheetRef.watch(playbackSnapshotProvider).value ?? snap;
                   final activeChapterIdx = liveSnap.currentChapterIndex;
-                  return ListView.separated(
+                  return ListView.builder(
                     controller: scrollController,
                     itemCount: details.chapters.length,
-                    separatorBuilder: (_, _) =>
-                        const Divider(height: 1, color: VellumPalette.hairline),
                     itemBuilder: (_, index) {
                       final ch = details.chapters[index];
                       final isCurrent = index == activeChapterIdx;
@@ -685,27 +667,16 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen>
                             color: isCurrent ? accent : VellumPalette.textMuted,
                           ),
                         ),
-                        title: Text(
-                          cleanChapterTitle(
+                        title: ContentsLine(
+                          title: cleanChapterTitle(
                             ch.title,
                             bookTitle: details.book.displayTitle,
                             rawAlbum: details.book.rawAlbum,
                           ),
-                          style: TextStyle(
-                            color:
-                                isCurrent ? accent : VellumPalette.textPrimary,
-                            fontWeight:
-                                isCurrent ? FontWeight.w600 : FontWeight.normal,
-                          ),
-                        ),
-                        trailing: Text(
-                          ch.durationMs > 0
+                          time: ch.durationMs > 0
                               ? formatDuration(ch.durationMs)
                               : '',
-                          style: vellumTabularStyle.copyWith(
-                            color: VellumPalette.textSecondary,
-                            fontSize: 12,
-                          ),
+                          isCurrent: isCurrent,
                         ),
                         onTap: () {
                           Navigator.of(ctx).pop();
@@ -736,7 +707,7 @@ class _ToggleableTimeLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return VellumNoSplashInkWell(
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(vellumCornerRadius),
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
@@ -757,12 +728,10 @@ class _ToggleableTimeLabel extends StatelessWidget {
 class _PlaybackSpeedPill extends StatelessWidget {
   const _PlaybackSpeedPill({
     required this.speed,
-    required this.accent,
     required this.onTap,
   });
 
   final double speed;
-  final Color accent;
   final VoidCallback onTap;
 
   @override
@@ -773,7 +742,6 @@ class _PlaybackSpeedPill extends StatelessWidget {
       icon: Icons.speed_rounded,
       label: formatPlaybackSpeed(normalized),
       isActive: normalized != 1.0,
-      accent: accent,
       onTap: onTap,
     );
   }
@@ -782,12 +750,10 @@ class _PlaybackSpeedPill extends StatelessWidget {
 class _SleepTimerPill extends StatelessWidget {
   const _SleepTimerPill({
     required this.sleepTimer,
-    required this.accent,
     required this.onTap,
   });
 
   final SleepTimerState sleepTimer;
-  final Color accent;
   final VoidCallback onTap;
 
   @override
@@ -805,7 +771,6 @@ class _SleepTimerPill extends StatelessWidget {
           : Icons.bedtime_outlined,
       label: label,
       isActive: sleepTimer.isActive,
-      accent: accent,
       onTap: onTap,
     );
   }
@@ -817,7 +782,6 @@ class _NowPlayingUtilityPill extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.isActive,
-    required this.accent,
     required this.onTap,
   });
 
@@ -825,32 +789,27 @@ class _NowPlayingUtilityPill extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool isActive;
-  final Color accent;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final fg = isActive ? accent : VellumPalette.textSecondary;
+    final fg = isActive
+        ? Theme.of(context).colorScheme.primary
+        : VellumPalette.textSecondary;
 
     return FittedBox(
       fit: BoxFit.scaleDown,
       child: Tooltip(
         message: tooltip,
         child: VellumNoSplashInkWell(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(vellumCornerRadius),
           onTap: onTap,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
             decoration: BoxDecoration(
-              color: isActive
-                  ? accent.withValues(alpha: 0.14)
-                  : VellumPalette.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: isActive
-                    ? accent.withValues(alpha: 0.45)
-                    : VellumPalette.hairline,
-              ),
+              color: VellumPalette.surface,
+              borderRadius: BorderRadius.circular(vellumCornerRadius),
+              border: Border.all(color: VellumPalette.hairline),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,

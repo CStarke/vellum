@@ -475,22 +475,13 @@ void main() {
     expect(find.text('Multi-file Chapters'), findsNothing);
     expect(find.text('Chapters • 1'), findsOneWidget);
     expect(find.text('Bookmarks • 0'), findsOneWidget);
-    final tabHeaderContainer = tester.widget<Container>(
-      find.ancestor(
-        of: find.byType(TabBar),
-        matching: find.byWidgetPredicate(
-          (w) =>
-              w is Container &&
-              w.decoration is BoxDecoration &&
-              (w.decoration as BoxDecoration).borderRadius ==
-                  const BorderRadius.vertical(bottom: Radius.circular(22)),
-        ),
-      ),
+    // Chapters scroll under the pinned tabs, so they must not show through.
+    final tabHeader = tester.widget<DecoratedBox>(
+      find
+          .ancestor(of: find.byType(TabBar), matching: find.byType(DecoratedBox))
+          .first,
     );
-    expect(
-      (tabHeaderContainer.decoration as BoxDecoration).color,
-      isNot(VellumPalette.bg),
-    );
+    expect((tabHeader.decoration as BoxDecoration).color?.a, 1);
     final tabBar = tester.widget<TabBar>(find.byType(TabBar));
     expect(tabBar.dividerHeight, 0);
     expect(tabBar.splashFactory, NoSplash.splashFactory);
@@ -1199,8 +1190,8 @@ void main() {
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Harry Potter'), findsOneWidget);
-    expect(find.text('Standalone'), findsOneWidget);
+    expect(find.text('HARRY POTTER'), findsOneWidget);
+    expect(find.text('STANDALONE'), findsOneWidget);
     final p1 = tester.getTopLeft(find.text('Philosopher Stone'));
     final p3 = tester.getTopLeft(find.text('Prisoner of Azkaban'));
     expect(p1.dy, lessThan(p3.dy));
@@ -1214,8 +1205,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
-    expect(find.text('J.K. Rowling'), findsOneWidget);
-    expect(find.text('J.R.R. Tolkien'), findsOneWidget);
+    expect(find.text('J.K. ROWLING'), findsOneWidget);
+    expect(find.text('J.R.R. TOLKIEN'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Sort and display'));
     await tester.pumpAndSettle();
@@ -1225,8 +1216,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
-    expect(find.text('Stephen Fry'), findsOneWidget);
-    expect(find.text('Andy Serkis'), findsOneWidget);
+    expect(find.text('STEPHEN FRY'), findsOneWidget);
+    expect(find.text('ANDY SERKIS'), findsOneWidget);
 
     // Tap List icon -> switches back to Grid view.
     await tester.tap(find.byTooltip('List view'));
@@ -1486,7 +1477,7 @@ void main() {
     final openMenuMaterial = tester.widget<Material>(
       find.ancestor(of: find.text('Series').last, matching: find.byType(Material)).first,
     );
-    expect(openMenuMaterial.borderRadius, BorderRadius.circular(16));
+    expect(openMenuMaterial.borderRadius, BorderRadius.circular(4));
     expect(
       tester.getSize(
         find.ancestor(of: find.text('Series').last, matching: find.byType(Material)).first,
@@ -1573,8 +1564,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(FolderFlightOverlay), findsNothing);
     expect(find.byType(ShelfFolderTile), findsNothing);
-    expect(find.text('Standalone'), findsNothing);
-    expect(find.text('Harry Potter'), findsOneWidget);
+    expect(find.text('STANDALONE'), findsNothing);
+    expect(find.text('HARRY POTTER'), findsOneWidget);
     expect(find.byType(BookGridCard), findsNWidgets(2));
     expect(find.text('1'), findsOneWidget);
     expect(find.text('3'), findsOneWidget);
@@ -1594,7 +1585,7 @@ void main() {
 
     // Collapse back to all shelves via inline back header (reverse flight).
     // LIBRARY (3) and Sort · Series must stay at opacity 1.0 mid-collapse.
-    await tester.tap(find.text('Harry Potter'));
+    await tester.tap(find.text('HARRY POTTER'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.byType(FolderFlightOverlay), findsOneWidget);
@@ -1650,15 +1641,15 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(FolderFlightOverlay), findsNothing);
     expect(find.byType(StackFolderCard), findsNothing);
-    expect(find.text('J.K. Rowling'), findsNothing);
-    expect(find.text('J.R.R. Tolkien'), findsOneWidget);
+    expect(find.text('J.K. ROWLING'), findsNothing);
+    expect(find.text('J.R.R. TOLKIEN'), findsOneWidget);
     expect(find.byType(BookListTile), findsNWidgets(1));
     expect(find.text('The Hobbit'), findsAtLeastNWidgets(1));
     expect(find.text('Philosopher Stone'), findsNothing);
 
     // No AppBar back button next to Vellum; collapse back via category header.
     expect(find.byTooltip('Back to folders'), findsNothing);
-    await tester.tap(find.text('J.R.R. Tolkien'));
+    await tester.tap(find.text('J.R.R. TOLKIEN'));
     await tester.pumpAndSettle();
     expect(find.byType(StackFolderCard), findsNWidgets(2));
   });

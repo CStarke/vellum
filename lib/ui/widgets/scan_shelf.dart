@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 
 /// A small wooden shelf of worn old books. Each new one drops into place with
@@ -137,16 +138,6 @@ class _ShelfPainter extends CustomPainter {
   static const _heights = [25.0, 21.0, 27.0, 23.0, 26.0, 20.0, 24.0, 22.0];
   static const _widths = [9.0, 10.0, 8.0, 10.0, 9.0];
 
-  /// Leather and cloth: walnut, tan, oxblood, umber, bottle green, saddle.
-  static const _bindings = [
-    Color(0xFF5E4331),
-    Color(0xFF8F6C45),
-    Color(0xFF653A30),
-    Color(0xFF44362B),
-    Color(0xFF474C3B),
-    Color(0xFF77553A),
-  ];
-
   @override
   void paint(Canvas canvas, Size size) {
     final now = state._time.value;
@@ -189,7 +180,7 @@ class _ShelfPainter extends CustomPainter {
     canvas.translate(x + width, floor - lift);
     canvas.rotate(lean);
     final spine = Rect.fromLTWH(-width, -height, width, height);
-    final binding = _bindings[(i * 5 + i ~/ 6 * 2) % _bindings.length];
+    final binding = vellumLeathers[(i * 5 + i ~/ 6 * 2) % vellumLeathers.length];
     final shape = RRect.fromRectAndCorners(
       spine,
       topLeft: const Radius.circular(1.5),

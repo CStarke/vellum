@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/library_grouping.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import '../widgets/batch_edit_books_dialog.dart';
 import '../widgets/collection_folders.dart';
@@ -464,7 +465,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
       items: items,
       reverse: reverse,
       isShelfMode: isShelf,
-      endCornerRadius: bookCoverRadiusForViewMode(viewMode),
+      endCornerRadius: vellumCornerRadius,
       isGridMode: viewMode != 'list',
       compactGrid: viewMode == 'grid3',
       showSeriesBadge: groupBy == LibraryGroupBy.series,
@@ -614,7 +615,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
     final hasMiniPlayer = ref.watch(
       playbackSnapshotProvider.select((s) => s.value?.book != null),
     );
-    final listBottomPadding = hasMiniPlayer ? 104.0 : 28.0;
+    final listBottomPadding = hasMiniPlayer
+        ? MiniPlayerBar.clearance + MediaQuery.viewPaddingOf(context).bottom
+        : 28.0;
     final allBooksList = booksAsync.value ?? const <BookWithDetails>[];
     final filteredBooks = _filterBooks(allBooksList);
     final allSections = groupLibraryBooks(
@@ -1217,7 +1220,7 @@ class _EmptyLibraryView extends StatelessWidget {
                 height: 72,
                 decoration: BoxDecoration(
                   color: VellumPalette.surface,
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: BorderRadius.circular(vellumCornerRadius),
                   border: Border.all(color: VellumPalette.hairline),
                 ),
                 child: Icon(
@@ -1295,48 +1298,18 @@ class _LibrarySectionHeader extends StatelessWidget {
     final accent = Theme.of(context).colorScheme.primary;
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 10),
-      child: Row(
-        children: [
-          if (onBack != null) ...[
-            Icon(Icons.arrow_back_ios_new_rounded, size: 15, color: accent),
-            const SizedBox(width: 8),
-          ] else ...[
-            Container(
-              width: 3,
-              height: 15,
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(width: 8),
-          ],
-          Flexible(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: vellumSerifStyle.copyWith(
-                fontSize: 17,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            '• $count',
-            style: vellumTabularStyle.copyWith(
-              color: VellumPalette.textMuted,
-              fontSize: 12.5,
-            ),
-          ),
-        ],
+      child: GiltHeading(
+        title,
+        note: '$count',
+        leading: onBack == null
+            ? null
+            : Icon(Icons.arrow_back_ios_new_rounded, size: 15, color: accent),
       ),
     );
     if (onBack == null) return content;
     return VellumNoSplashInkWell(
       onTap: onBack,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(vellumCornerRadius),
       child: content,
     );
   }
@@ -1546,7 +1519,7 @@ class _CompactGroupSinglesToggle extends StatelessWidget {
       label: 'Group Singles',
       child: InkWell(
         onTap: enabled ? () => onChanged?.call(!value) : null,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(vellumCornerRadius),
         splashFactory: NoSplash.splashFactory,
         overlayColor: const WidgetStatePropertyAll(Colors.transparent),
         highlightColor: Colors.transparent,
@@ -1660,7 +1633,7 @@ class _ThemedDropdownField<T> extends StatelessWidget {
                 color: enabled
                     ? accent.withValues(alpha: 0.12)
                     : VellumPalette.surface.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(vellumCornerRadius),
                 border: Border.all(
                   color: enabled
                       ? accent.withValues(alpha: 0.5)
@@ -1696,7 +1669,7 @@ class _ThemedDropdownField<T> extends StatelessWidget {
     VoidCallback? onTap,
   }) {
     return VellumNoSplashInkWell(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(vellumCornerRadius),
       onTap: onTap,
       child: SizedBox(
         height: _itemHeight,
@@ -1801,11 +1774,11 @@ class _ThemedDropdownField<T> extends StatelessWidget {
               child: Material(
                 color: cardColor,
                 elevation: 0,
-                borderRadius: BorderRadius.circular(14 + 2 * t),
+                borderRadius: BorderRadius.circular(vellumCornerRadius),
                 clipBehavior: Clip.antiAlias,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14 + 2 * t),
+                    borderRadius: BorderRadius.circular(vellumCornerRadius),
                     border: Border.all(color: borderColor),
                   ),
                   child: ClipRect(

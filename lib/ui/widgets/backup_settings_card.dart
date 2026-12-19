@@ -97,7 +97,7 @@ class _BackupSettingsButtonsState extends ConsumerState<BackupSettingsButtons> {
               onTap: _busy ? null : () => _run('Export', _export),
             ),
           ),
-          const VerticalDivider(width: 1, color: VellumPalette.hairline),
+          const VerticalDivider(width: 1, indent: 5, color: VellumPalette.hairline),
           Expanded(
             child: CardActionButton(
               icon: Icons.vertical_align_bottom_rounded,

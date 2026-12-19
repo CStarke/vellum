@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/audiobook.dart';
 import '../../core/utils/time_format.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 
 Future<void> showPlaybackSpeedSheet(BuildContext context) {
@@ -125,7 +126,7 @@ class _PlaybackSpeedSheetState extends ConsumerState<_PlaybackSpeedSheet> {
                   color: isNormal
                       ? VellumPalette.surfaceElevated
                       : accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(vellumCornerRadius),
                   border: Border.all(
                     color: isNormal
                         ? VellumPalette.hairline
@@ -325,6 +326,9 @@ class _SpeedPresetChip extends StatelessWidget {
         foregroundColor: selected ? accent : VellumPalette.textPrimary,
         side: BorderSide(
           color: selected ? accent : VellumPalette.hairline,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(vellumCornerRadius),
         ),
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),

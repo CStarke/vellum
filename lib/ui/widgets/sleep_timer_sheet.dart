@@ -5,6 +5,7 @@ import '../../core/utils/time_format.dart';
 import '../../features/player/sleep_timer.dart';
 import '../../features/player/vellum_audio_handler.dart';
 import '../../state/vellum_providers.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import 'vellum_numeric_field.dart';
 
@@ -98,7 +99,7 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                 ),
                 decoration: BoxDecoration(
                   color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(vellumCornerRadius),
                   border: Border.all(color: accent.withValues(alpha: 0.38)),
                 ),
                 child: Row(
@@ -242,6 +243,9 @@ class _TimerPresetChip extends StatelessWidget {
         backgroundColor: VellumPalette.surfaceElevated,
         foregroundColor: VellumPalette.textPrimary,
         side: const BorderSide(color: VellumPalette.hairline),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(vellumCornerRadius),
+        ),
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),
       ),

@@ -7,6 +7,7 @@ import '../../features/player/sleep_timer.dart';
 import '../../features/player/vellum_audio_handler.dart';
 import '../../state/vellum_providers.dart';
 import '../screens/now_playing_screen.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 import 'book_cover.dart';
 import 'play_pause_button.dart';
@@ -14,6 +15,10 @@ import 'skip_arrow_icon.dart';
 
 class MiniPlayerBar extends ConsumerStatefulWidget {
   const MiniPlayerBar({super.key});
+
+  /// Room to leave under a list so its last row scrolls clear of the bar,
+  /// on top of the system's own navigation area.
+  static const double clearance = 96;
 
   @override
   ConsumerState<MiniPlayerBar> createState() => _MiniPlayerBarState();
@@ -86,7 +91,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(vellumCornerRadius),
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withValues(alpha: 0.45),
@@ -104,7 +109,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
             child: Material(
               color: VellumPalette.surfaceElevated,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(vellumCornerRadius),
                 side: const BorderSide(color: VellumPalette.hairline),
               ),
               clipBehavior: Clip.antiAlias,
@@ -115,18 +120,18 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
                     children: [
                       Expanded(
                         child: VellumNoSplashInkWell(
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(vellumCornerRadius),
                           onTap: () => openNowPlayingScreen(context),
                           child: Padding(
-                            padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                            padding: const EdgeInsets.fromLTRB(12, 8, 8, 0),
                             child: Row(
                               children: [
                                 SizedBox(
-                                  width: 44,
-                                  height: 44,
+                                  width: 50,
+                                  height: 50,
                                   child: BookCover(
                                     book: bookDetails.book,
-                                    borderRadius: 8,
+                                    borderRadius: 2,
                                   ),
                                 ),
                               const SizedBox(width: 12),
@@ -226,11 +231,18 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
                     const SizedBox(width: 4),
                   ],
                 ),
-                LinearProgressIndicator(
-                  value: snap.progressFraction,
-                  minHeight: 2.5,
-                  backgroundColor: VellumPalette.hairline,
-                  valueColor: AlwaysStoppedAnimation<Color>(accent),
+                // The ledge the book stands on, with progress inlaid.
+                SizedBox(
+                  height: 11,
+                  child: CustomPaint(
+                    painter: const WoodPlankPainter(seed: 7, grainLines: 4),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Center(
+                        child: GiltProgressBar(value: snap.progressFraction),
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),

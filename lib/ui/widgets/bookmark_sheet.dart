@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/utils/time_format.dart';
+import '../theme/rustic.dart';
 import '../theme/vellum_theme.dart';
 
 Future<String?> showBookmarkNoteDialog(
@@ -72,7 +73,7 @@ class _BookmarkNoteDialogState extends State<_BookmarkNoteDialog> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: VellumPalette.surface,
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(vellumCornerRadius),
                 border: Border.all(color: VellumPalette.hairline),
               ),
               child: Text(
