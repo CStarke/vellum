@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../models/audiobook.dart';
+import '../utils/debug_log.dart';
 
 class VellumDatabase {
   VellumDatabase._(this._db);
@@ -44,7 +45,9 @@ class VellumDatabase {
           if (enableWal) {
             try {
               await db.rawQuery('PRAGMA journal_mode = WAL');
-            } catch (_) {}
+            } catch (e) {
+              vlog('db', 'Could not enable WAL mode', e);
+            }
           }
         },
         onCreate: _onCreate,

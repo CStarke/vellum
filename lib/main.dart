@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Platform;
-import 'dart:ui' show AppExitResponse;
+import 'dart:ui' show AppExitResponse, PlatformDispatcher;
 
 import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'core/db/vellum_database.dart';
+import 'core/utils/debug_log.dart';
 import 'features/group_listen/sync_protocol.dart';
 import 'features/player/cover_uri_signer.dart';
 import 'features/player/vellum_audio_handler.dart';
@@ -17,8 +18,37 @@ import 'ui/screens/library_screen.dart';
 import 'ui/theme/vellum_theme.dart';
 import 'ui/widgets/group_listen_sheet.dart';
 
+/// Records anything nobody caught (including failed fire-and-forget futures) in
+/// the debug log, then lets Flutter report it as usual.
+void _logUncaughtErrors() {
+  final defaultOnError = FlutterError.onError;
+  FlutterError.onError = (details) {
+    vlog(
+      'flutter',
+      'Error ${details.context?.toDescription() ?? 'in framework'}',
+      details.exceptionAsString(),
+    );
+    defaultOnError?.call(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    final origin = stack.toString().trim().split('\n').take(4).join('\n    ');
+    vlog('uncaught', 'Unhandled error', '$error\n    $origin');
+    return false;
+  };
+}
+
+/// Runs one shutdown step, so a failure can't stop the app from closing.
+Future<void> _exitStep(String name, Future<void> Function() step) async {
+  try {
+    await step();
+  } catch (e) {
+    vlog('app', 'Shutdown step "$name" failed', e);
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  _logUncaughtErrors();
 
   final db = await VellumDatabase.open();
   final coverCacheDir = await resolveCoverCacheDir();
@@ -72,12 +102,15 @@ class _VellumAppState extends ConsumerState<VellumApp> {
       onExitRequested: () async {
         final party = ref.read(groupListenControllerProvider);
         if (party.state.isInRoom) {
-          await party
-              .leaveRoom(awaitClose: true)
-              .timeout(const Duration(seconds: 2), onTimeout: () {});
+          await _exitStep(
+            'leave party',
+            () => party
+                .leaveRoom(awaitClose: true)
+                .timeout(const Duration(seconds: 2), onTimeout: () {}),
+          );
         }
-        await audioHandler.disposeHandler();
-        await db.close();
+        await _exitStep('stop playback', audioHandler.disposeHandler);
+        await _exitStep('close database', db.close);
         return AppExitResponse.exit;
       },
     );
@@ -93,13 +126,15 @@ class _VellumAppState extends ConsumerState<VellumApp> {
       final appLinks = AppLinks();
       appLinks.getInitialLink().then((uri) {
         if (uri != null) _handleIncomingUri(uri);
-      }).catchError((_) {});
+      }).catchError((Object e) {
+        vlog('app', 'Reading the launch link failed', e);
+      });
       _linkSub = appLinks.uriLinkStream.listen(
         _handleIncomingUri,
-        onError: (_) {},
+        onError: (Object e) => vlog('app', 'Invite link stream failed', e),
       );
-    } catch (_) {
-      // Deep-link plugin unavailable in unit/widget test environments.
+    } catch (e) {
+      vlog('app', 'Invite links are unavailable', e);
     }
   }
 

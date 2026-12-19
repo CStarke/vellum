@@ -7,6 +7,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.util.Log
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
@@ -88,7 +89,8 @@ class CoverArtProvider : ContentProvider() {
         return try {
             val bytes = File(dir, KEY_FILE_NAME).readBytes()
             if (bytes.size == KEY_LENGTH) bytes.also { cachedKey = it } else null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read the cover signing key", e)
             null
         }
     }
@@ -106,7 +108,8 @@ class CoverArtProvider : ContentProvider() {
                 expected.toByteArray(Charsets.US_ASCII),
                 sig.lowercase().toByteArray(Charsets.US_ASCII),
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not verify a cover signature", e)
             false
         }
     }
@@ -119,7 +122,8 @@ class CoverArtProvider : ContentProvider() {
 
         val file = try {
             File(rawPath).canonicalFile
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not resolve a cover path", e)
             return null
         }
 
@@ -131,8 +135,10 @@ class CoverArtProvider : ContentProvider() {
         val appDataDir = context?.applicationInfo?.dataDir?.let {
             try {
                 File(it).canonicalPath
-            } catch (_: Exception) {
-                null
+            } catch (e: Exception) {
+                // Fail closed: the private-dir check below can't run without it.
+                Log.w(TAG, "Could not resolve the app data dir", e)
+                return null
             }
         }
         if (appDataDir != null) {
@@ -147,6 +153,7 @@ class CoverArtProvider : ContentProvider() {
     }
 
     private companion object {
+        const val TAG = "CoverArtProvider"
         val ALLOWED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
         const val KEY_FILE_NAME = "cover_uri_key"
         const val KEY_LENGTH = 32

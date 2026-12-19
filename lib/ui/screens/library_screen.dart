@@ -1209,7 +1209,7 @@ class _ScanBanner extends StatelessWidget {
               isError
                   ? status.error!
                   : 'Scanning: ${status.currentLabel} (${status.booksFound} found)',
-              maxLines: 1,
+              maxLines: isError ? 5 : 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: VellumPalette.textSecondary,

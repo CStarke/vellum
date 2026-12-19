@@ -520,11 +520,16 @@ class GroupListenController extends ChangeNotifier {
     _channel = null;
     try {
       await sub?.cancel();
-    } catch (_) {}
+    } catch (e) {
+      vlog('party', 'Cancelling the socket listener failed', e);
+    }
     if (channel != null) {
       try {
         await channel.sink.close().timeout(const Duration(milliseconds: 500));
-      } catch (_) {}
+      } catch (_) {
+        // Expected on a dead network: the close handshake can't complete, and
+        // the socket is already detached from this controller.
+      }
     }
   }
 
@@ -766,7 +771,8 @@ class GroupListenController extends ChangeNotifier {
     final Map<String, dynamic> msg;
     try {
       msg = (jsonDecode(raw) as Map).cast<String, dynamic>();
-    } catch (_) {
+    } catch (e) {
+      vlog('party', 'Ignored malformed relay message', e);
       return;
     }
 
@@ -901,7 +907,14 @@ class GroupListenController extends ChangeNotifier {
     final key = '${roomState.bookTitle}|${roomState.totalDurationMs}';
     if (key == _lastAutoMatchKey) return;
     _lastAutoMatchKey = key;
-    final books = await loadLibraryBooks();
+    final List<BookWithDetails> books;
+    try {
+      books = await loadLibraryBooks();
+    } catch (_) {
+      // Let the next room update retry; the message queue logs the error.
+      if (_lastAutoMatchKey == key) _lastAutoMatchKey = null;
+      rethrow;
+    }
     if (_disposed || !_state.isInRoom) return;
     final candidates = matchLocalBooks(
       books,

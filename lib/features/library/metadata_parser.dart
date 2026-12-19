@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import '../../core/utils/debug_log.dart';
 import 'parsers/id3_parser.dart';
 import 'parsers/mp4_parser.dart';
 import 'parsers/parser_utils.dart';
@@ -11,6 +12,18 @@ import 'parsers/vorbis_flac_parser.dart';
 export 'parsers/cue_parser.dart';
 export 'parsers/parser_utils.dart'
     show ExtractedAudioMetadata, ExtractedChapter;
+
+/// The audio file itself could not be read (permission, I/O error, share gone),
+/// as opposed to being readable but having missing or malformed tags.
+class UnreadableAudioFileException implements Exception {
+  const UnreadableAudioFileException(this.path, this.cause);
+
+  final String path;
+  final Object cause;
+
+  @override
+  String toString() => 'Cannot read $path ($cause)';
+}
 
 class AudioMetadataParser {
   static const supportedExtensions = <String>{
@@ -30,6 +43,11 @@ class AudioMetadataParser {
     return supportedExtensions.contains(p.extension(filePath).toLowerCase());
   }
 
+  /// Reads tags, chapters and duration from [filePath].
+  ///
+  /// Malformed tags yield empty metadata, so the book is still playable.
+  /// Throws [UnreadableAudioFileException] when the file can't be read at all:
+  /// callers must not mistake that for "this file has no tags".
   static Future<ExtractedAudioMetadata> parseFile(String filePath) async {
     final ext = p.extension(filePath).toLowerCase();
     try {
@@ -50,8 +68,25 @@ class AudioMetadataParser {
         default:
           return const ExtractedAudioMetadata();
       }
-    } catch (_) {
+    } catch (e) {
+      if (e is FileSystemException) await _throwIfUnreadable(filePath);
+      vlog('scan', 'Could not parse tags in $filePath', e);
       return const ExtractedAudioMetadata();
+    }
+  }
+
+  /// Corrupt tags can also surface as a [FileSystemException] (e.g. a seek to a
+  /// nonsense offset), so check whether the file itself is readable.
+  static Future<void> _throwIfUnreadable(String filePath) async {
+    try {
+      final raf = await File(filePath).open();
+      try {
+        await raf.read(1);
+      } finally {
+        await raf.close();
+      }
+    } on FileSystemException catch (e) {
+      throw UnreadableAudioFileException(filePath, e);
     }
   }
 

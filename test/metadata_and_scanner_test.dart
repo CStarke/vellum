@@ -338,6 +338,146 @@ FILE "Dune.mp3" MP3
       expect(titles, ['Dune']);
     });
 
+    group('unreadable files', () {
+      // Every file whose name is in [locked] fails as if the card dropped out.
+      final locked = <String>{};
+      late LibraryScanner scanner;
+      late LibraryRoot root;
+
+      Future<void> addPart(Directory dir, int n, String album) =>
+          File(p.join(dir.path, '0$n.mp3')).writeAsBytes(_buildId3v23File([
+            _id3TextFrame('TIT2', 'Chapter $n'),
+            _id3TextFrame('TALB', album),
+            _id3TextFrame('TLEN', '60000'),
+          ]));
+
+      setUp(() async {
+        locked.clear();
+        root = LibraryRoot(id: 'r1', path: tempDir.path, label: 'Books');
+        await db.upsertLibraryRoot(root);
+        scanner = LibraryScanner(
+          db: db,
+          coverCacheDirPath: p.join(tempDir.path, '.cache'),
+          readMetadata: (path) {
+            if (locked.contains(p.basename(path))) {
+              throw UnreadableAudioFileException(path, 'locked');
+            }
+            return AudioMetadataParser.parseFile(path);
+          },
+          readCue: (path) {
+            if (locked.contains(p.basename(path))) {
+              throw FileSystemException('locked', path);
+            }
+            return CueParser.parseFile(path);
+          },
+        );
+      });
+
+      test('never blank out or delete an existing book, and recover later',
+          () async {
+        final dir = await writeBook('dune_folder', 'Dune');
+        await addPart(dir, 2, 'Dune');
+        await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+        final before = (await db.getAllBooksWithDetails()).single;
+        expect(before.chapters, hasLength(2));
+
+        locked.add('02.mp3');
+        await scanner.scanRoot(
+          root,
+          cleanAlbumPrefixes: true,
+          forceFullRescan: true,
+        );
+        expect(scanner.unreadableDirs, {dir.path});
+        final during = (await db.getAllBooksWithDetails()).single;
+        expect(during.book.id, before.book.id);
+        expect(during.book.displayTitle, 'Dune');
+        expect(
+          [for (final c in during.chapters) c.title],
+          ['Chapter 1', 'Chapter 2'],
+        );
+        expect(during.book.totalDurationMs, 120000);
+
+        locked.clear();
+        await addPart(dir, 3, 'Dune');
+        await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+        expect(scanner.unreadableDirs, isEmpty);
+        expect(
+          (await db.getAllBooksWithDetails()).single.chapters,
+          hasLength(3),
+        );
+      });
+
+      test('a CUE book keeps its chapters and is not imported twice', () async {
+        final dir = await writeBook('cue_folder', 'Cue Book');
+        await File(p.join(dir.path, '01.cue')).writeAsString(
+          'TITLE "Cue Book"\nFILE "01.mp3" MP3\n'
+          '  TRACK 01 AUDIO\n    TITLE "One"\n    INDEX 01 00:00:00\n'
+          '  TRACK 02 AUDIO\n    TITLE "Two"\n    INDEX 01 00:30:00\n',
+        );
+        await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+        final before = (await db.getAllBooksWithDetails()).single;
+        expect(before.chapters, hasLength(2));
+
+        locked.add('01.cue');
+        // Keep one book readable so the empty-root guard isn't what saves us.
+        await writeBook('other', 'Other');
+        await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+        final skipped = await scanner.reparseBooks(
+          [before],
+          cleanAlbumPrefixes: true,
+        );
+
+        expect(skipped, [before.book.displayTitle]);
+        final after = await db.getAllBooksWithDetails();
+        expect(after, hasLength(2));
+        final cue = after.singleWhere((b) => b.book.id == before.book.id);
+        expect(cue.book.formatKind, AudiobookFormat.cueSheet);
+        expect(cue.chapters, hasLength(2));
+      });
+
+      test('re-reading tags with a part missing does not drop chapters',
+          () async {
+        final dir = await writeBook('dune_folder', 'Dune');
+        await addPart(dir, 2, 'Dune');
+        await scanner.scanRoot(root, cleanAlbumPrefixes: true);
+        final before = (await db.getAllBooksWithDetails()).single;
+
+        await File(p.join(dir.path, '02.mp3')).delete();
+        expect(
+          await scanner.reparseBooks([before], cleanAlbumPrefixes: true),
+          ['Dune'],
+        );
+        expect(
+          (await db.getAllBooksWithDetails()).single.chapters,
+          hasLength(2),
+        );
+      });
+
+      test('a missing library folder is an error, not zero books', () {
+        expect(
+          scanner.scanRoot(
+            LibraryRoot(
+              id: 'gone',
+              path: p.join(tempDir.path, 'gone'),
+              label: 'Gone',
+            ),
+            cleanAlbumPrefixes: true,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+      });
+
+      test('parseFile separates unreadable files from bad tags', () async {
+        await expectLater(
+          AudioMetadataParser.parseFile(p.join(tempDir.path, 'nope.mp3')),
+          throwsA(isA<UnreadableAudioFileException>()),
+        );
+        final junk = File(p.join(tempDir.path, 'junk.m4b'));
+        await junk.writeAsBytes(List.filled(64, 0xFF));
+        expect((await AudioMetadataParser.parseFile(junk.path)).album, isNull);
+      });
+    });
+
     test('books under folders that failed to list are never deleted', () async {
       final root = LibraryRoot(id: 'r1', path: tempDir.path, label: 'Books');
       await db.upsertLibraryRoot(root);

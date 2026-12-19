@@ -48,10 +48,20 @@ class LibraryScanner {
   LibraryScanner({
     required this.db,
     required this.coverCacheDirPath,
-  });
+    Future<ExtractedAudioMetadata> Function(String path)? readMetadata,
+    Future<CueSheetData> Function(String path)? readCue,
+  })  : _readMetadata = readMetadata ?? AudioMetadataParser.parseFile,
+        _readCue = readCue ?? CueParser.parseFile;
 
   final VellumDatabase db;
   final String coverCacheDirPath;
+  final Future<ExtractedAudioMetadata> Function(String path) _readMetadata;
+  final Future<CueSheetData> Function(String path) _readCue;
+
+  /// Folders from the last [scanRoot] that could not be fully read. Their
+  /// existing books were left exactly as they were.
+  Set<String> get unreadableDirs => Set.unmodifiable(_unreadableDirs);
+  Set<String> _unreadableDirs = const {};
 
   static const _imageExts = {'.jpg', '.jpeg', '.png', '.webp'};
   static final _discDirRe = RegExp(
@@ -91,8 +101,13 @@ class LibraryScanner {
     void Function(ScanProgress)? onProgress,
   }) async {
     final dir = Directory(root.path);
+    _unreadableDirs = const {};
     if (!await dir.exists()) {
-      return 0;
+      throw FileSystemException(
+        'Folder not found, so its existing books were kept. Check that the '
+        'drive, card or share is connected',
+        root.path,
+      );
     }
 
     final existingIndex = forceFullRescan
@@ -100,6 +115,7 @@ class LibraryScanner {
         : await db.getBookScanIndexForRoot(root.id);
     final discoveredBookIds = <String>{};
     final failedDirs = <String>{};
+    _unreadableDirs = failedDirs;
     final ok = await _scanDirectory(
       dir,
       root: root,
@@ -122,6 +138,8 @@ class LibraryScanner {
     // more likely to be an unmounted card, a disconnected share, or lost media
     // access than a deliberately emptied library.
     if (discoveredBookIds.isEmpty && await db.countBooksForRoot(root.id) > 0) {
+      // Already explained by unreadable folders, which the caller reports.
+      if (failedDirs.isNotEmpty) return 0;
       throw FileSystemException(
         'No audiobooks found, so your existing books, progress and bookmarks '
         'were kept. Check the folder is available, or remove it from the library',
@@ -145,128 +163,143 @@ class LibraryScanner {
 
   /// Re-reads file tags and sidecar/embedded artwork for only [books], avoiding
   /// a full root directory walk or wiping `content_hash`.
-  Future<void> reparseBooks(
+  ///
+  /// Books whose files can't all be read are left unchanged, since saving a
+  /// partial read would drop their chapters. Returns the titles skipped.
+  Future<List<String>> reparseBooks(
     List<BookWithDetails> books, {
     required bool cleanAlbumPrefixes,
   }) async {
+    final skipped = <String>[];
     for (final details in books) {
-      final book = details.book;
-      final seenPaths = <String>{};
-      final audioFiles = <File>[];
-      final discByPath = <String, int?>{};
-      for (final ch in details.chapters) {
-        if (seenPaths.add(ch.filePath)) {
-          final file = File(ch.filePath);
-          if (await file.exists()) {
-            audioFiles.add(file);
-            discByPath[ch.filePath] = ch.discNum;
+      try {
+        await _reparseBook(details, cleanAlbumPrefixes: cleanAlbumPrefixes);
+      } on Exception catch (e) {
+        vlog('scan', 'Could not re-read "${details.book.displayTitle}"', e);
+        skipped.add(details.book.displayTitle);
+      }
+    }
+    await _pruneOrphanedCachedCovers();
+    return skipped;
+  }
+
+  Future<void> _reparseBook(
+    BookWithDetails details, {
+    required bool cleanAlbumPrefixes,
+  }) async {
+    final book = details.book;
+    final seenPaths = <String>{};
+    final audioFiles = <File>[];
+    final discByPath = <String, int?>{};
+    for (final ch in details.chapters) {
+      if (seenPaths.add(ch.filePath)) {
+        final file = File(ch.filePath);
+        if (!await file.exists()) {
+          throw FileSystemException('Audio file is missing', ch.filePath);
+        }
+        audioFiles.add(file);
+        discByPath[ch.filePath] = ch.discNum;
+      }
+    }
+    if (audioFiles.isEmpty) return;
+
+    final bookDir = Directory(book.folderPath);
+    final cueFiles = <File>[];
+    final imageFiles = <File>[];
+    var folderAudioCount = 0;
+    final imageDirs = {
+      bookDir.path,
+      for (final f in audioFiles) p.dirname(f.path),
+    };
+    for (final dirPath in imageDirs) {
+      await for (final entity in Directory(dirPath).list(followLinks: false)) {
+        if (entity is! File) continue;
+        final ext = p.extension(entity.path).toLowerCase();
+        if (_imageExts.contains(ext)) {
+          imageFiles.add(entity);
+        } else if (dirPath == bookDir.path) {
+          if (ext == '.cue') {
+            cueFiles.add(entity);
+          } else if (AudioMetadataParser.isSupportedAudioFile(entity.path)) {
+            folderAudioCount++;
           }
         }
-      }
-      if (audioFiles.isEmpty) continue;
-
-      final bookDir = Directory(book.folderPath);
-      final cueFiles = <File>[];
-      final imageFiles = <File>[];
-      var folderAudioCount = 0;
-      final imageDirs = {
-        bookDir.path,
-        for (final f in audioFiles) p.dirname(f.path),
-      };
-      for (final dirPath in imageDirs) {
-        try {
-          await for (final entity in Directory(dirPath).list(followLinks: false)) {
-            if (entity is! File) continue;
-            final ext = p.extension(entity.path).toLowerCase();
-            if (_imageExts.contains(ext)) {
-              imageFiles.add(entity);
-            } else if (dirPath == bookDir.path) {
-              if (ext == '.cue') {
-                cueFiles.add(entity);
-              } else if (AudioMetadataParser.isSupportedAudioFile(entity.path)) {
-                folderAudioCount++;
-              }
-            }
-          }
-        } catch (_) {}
-      }
-
-      final root = LibraryRoot(
-        id: book.rootId,
-        path: book.folderPath,
-        label: p.basename(book.folderPath),
-      );
-
-      if (book.formatKind == AudiobookFormat.cueSheet) {
-        File? matchingCue;
-        CueSheetData? cueData;
-        for (final cue in cueFiles) {
-          if (_stableId('${book.rootId}|cue|${cue.path}') == book.id) {
-            try {
-              cueData = await CueParser.parseFile(cue.path);
-              matchingCue = cue;
-            } catch (_) {}
-            break;
-          }
-        }
-        if (matchingCue != null && cueData != null) {
-          final pairedAudio = audioFiles.first;
-          final hash = await _computeContentHash(
-            [pairedAudio, matchingCue, ...imageFiles],
-            cleanAlbumPrefixes: cleanAlbumPrefixes,
-          );
-          await _saveCueBook(
-            rootId: book.rootId,
-            dir: bookDir,
-            cueFile: matchingCue,
-            initialCue: cueData,
-            pairedAudio: pairedAudio,
-            cueBookId: book.id,
-            cueContentHash: hash,
-            imageFiles: imageFiles,
-            cleanAlbumPrefixes: cleanAlbumPrefixes,
-            isSharedFolder: cueFiles.length > 1 || folderAudioCount > 1,
-          );
-          continue;
-        }
-      }
-
-      if (audioFiles.length == 1 && book.formatKind != AudiobookFormat.multiFile) {
-        final track = _ScannedTrack(
-          file: audioFiles.first,
-          meta: await AudioMetadataParser.parseFile(audioFiles.first.path),
-        );
-        await _saveSingleFileBook(
-          root: root,
-          bookDir: bookDir,
-          track: track,
-          bookIdOverride: book.id,
-          imageFiles: imageFiles,
-          cleanAlbumPrefixes: cleanAlbumPrefixes,
-          isSharedFolder: folderAudioCount > 1,
-        );
-      } else {
-        final tracks = [
-          for (final file in audioFiles)
-            _ScannedTrack(
-              file: file,
-              meta: await AudioMetadataParser.parseFile(file.path),
-              discOverride: discByPath[file.path],
-            ),
-        ];
-        await _saveMultiFileBook(
-          root: root,
-          bookDir: bookDir,
-          tracks: tracks,
-          bookIdOverride: book.id,
-          imageFiles: imageFiles,
-          cleanAlbumPrefixes: cleanAlbumPrefixes,
-          isSharedFolder: folderAudioCount > audioFiles.length,
-        );
       }
     }
 
-    await _pruneOrphanedCachedCovers();
+    final root = LibraryRoot(
+      id: book.rootId,
+      path: book.folderPath,
+      label: p.basename(book.folderPath),
+    );
+
+    if (book.formatKind == AudiobookFormat.cueSheet) {
+      File? matchingCue;
+      CueSheetData? cueData;
+      for (final cue in cueFiles) {
+        if (_stableId('${book.rootId}|cue|${cue.path}') == book.id) {
+          // If this throws, the book is skipped rather than re-saved as a
+          // single file, which would discard its chapters.
+          cueData = await _readCue(cue.path);
+          matchingCue = cue;
+          break;
+        }
+      }
+      if (matchingCue != null && cueData != null) {
+        final pairedAudio = audioFiles.first;
+        final hash = await _computeContentHash(
+          [pairedAudio, matchingCue, ...imageFiles],
+          cleanAlbumPrefixes: cleanAlbumPrefixes,
+        );
+        await _saveCueBook(
+          rootId: book.rootId,
+          dir: bookDir,
+          cueFile: matchingCue,
+          initialCue: cueData,
+          pairedAudio: pairedAudio,
+          cueBookId: book.id,
+          cueContentHash: hash,
+          imageFiles: imageFiles,
+          cleanAlbumPrefixes: cleanAlbumPrefixes,
+          isSharedFolder: cueFiles.length > 1 || folderAudioCount > 1,
+        );
+        return;
+      }
+    }
+
+    if (audioFiles.length == 1 && book.formatKind != AudiobookFormat.multiFile) {
+      final track = _ScannedTrack(
+        file: audioFiles.first,
+        meta: await _readMetadata(audioFiles.first.path),
+      );
+      await _saveSingleFileBook(
+        root: root,
+        bookDir: bookDir,
+        track: track,
+        bookIdOverride: book.id,
+        imageFiles: imageFiles,
+        cleanAlbumPrefixes: cleanAlbumPrefixes,
+        isSharedFolder: folderAudioCount > 1,
+      );
+    } else {
+      final tracks = [
+        for (final file in audioFiles)
+          _ScannedTrack(
+            file: file,
+            meta: await _readMetadata(file.path),
+            discOverride: discByPath[file.path],
+          ),
+      ];
+      await _saveMultiFileBook(
+        root: root,
+        bookDir: bookDir,
+        tracks: tracks,
+        bookIdOverride: book.id,
+        imageFiles: imageFiles,
+        cleanAlbumPrefixes: cleanAlbumPrefixes,
+        isSharedFolder: folderAudioCount > audioFiles.length,
+      );
+    }
   }
 
   Future<void> _pruneOrphanedCachedCovers() async {
@@ -278,10 +311,30 @@ class LibraryScanner {
         if (entity is File && !activeCoverPaths.contains(entity.path)) {
           try {
             await entity.delete();
-          } catch (_) {}
+          } catch (e) {
+            vlog('scan', 'Could not delete old cover ${entity.path}', e);
+          }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      vlog('scan', 'Could not clean up the cover cache', e);
+    }
+  }
+
+  /// Reads tags for [file], or returns null and marks [dir] as failed when the
+  /// file can't be read, so its book is neither overwritten nor deleted.
+  Future<ExtractedAudioMetadata?> _readMetaOrProtect(
+    File file,
+    Directory dir,
+    Set<String> failedDirs,
+  ) async {
+    try {
+      return await _readMetadata(file.path);
+    } on UnreadableAudioFileException catch (e) {
+      vlog('scan', 'Skipped unreadable audio file', e);
+      failedDirs.add(dir.path);
+      return null;
+    }
   }
 
   Future<bool> _scanDirectory(
@@ -335,9 +388,20 @@ class LibraryScanner {
     for (final cueFile in cueFiles) {
       CueSheetData initialCue;
       try {
-        initialCue = await CueParser.parseFile(cueFile.path);
+        initialCue = await _readCue(cueFile.path);
       } catch (e) {
         vlog('scan', 'Skipped unreadable CUE sheet ${cueFile.path}', e);
+        // Keep the existing CUE book, and don't import its audio as a second,
+        // chapterless book. Without the sheet, only a matching name says which
+        // file that is; otherwise hold back the whole folder.
+        failedDirs.add(dir.path);
+        final stem = p.basenameWithoutExtension(cueFile.path).toLowerCase();
+        final paired = audioFiles.where(
+          (f) => p.basenameWithoutExtension(f.path).toLowerCase() == stem,
+        );
+        consumedAudioPaths.addAll(
+          (paired.isEmpty ? audioFiles : paired).map((f) => f.path),
+        );
         continue;
       }
       File? pairedAudio;
@@ -375,7 +439,8 @@ class LibraryScanner {
         continue;
       }
 
-      final meta = await AudioMetadataParser.parseFile(pairedAudio.path);
+      final meta = await _readMetaOrProtect(pairedAudio, dir, failedDirs);
+      if (meta == null) continue;
       await _saveCueBook(
         rootId: root.id,
         dir: dir,
@@ -459,8 +524,13 @@ class LibraryScanner {
           );
         } else {
           final multiDiscTracks = <_ScannedTrack>[];
+          var allRead = true;
           for (final entry in discAudioEntries) {
-            final meta = await AudioMetadataParser.parseFile(entry.$1.path);
+            final meta = await _readMetaOrProtect(entry.$1, dir, failedDirs);
+            if (meta == null) {
+              allRead = false;
+              break;
+            }
             multiDiscTracks.add(
               _ScannedTrack(
                 file: entry.$1,
@@ -469,17 +539,19 @@ class LibraryScanner {
               ),
             );
           }
-          await _saveMultiFileBook(
-            root: root,
-            bookDir: dir,
-            tracks: multiDiscTracks,
-            imageFiles: discImages,
-            cleanAlbumPrefixes: cleanAlbumPrefixes,
-            contentHashOverride: discHash,
-            isSharedFolder: false,
-            discoveredBookIds: discoveredBookIds,
-            onProgress: onProgress,
-          );
+          if (allRead) {
+            await _saveMultiFileBook(
+              root: root,
+              bookDir: dir,
+              tracks: multiDiscTracks,
+              imageFiles: discImages,
+              cleanAlbumPrefixes: cleanAlbumPrefixes,
+              contentHashOverride: discHash,
+              isSharedFolder: false,
+              discoveredBookIds: discoveredBookIds,
+              onProgress: onProgress,
+            );
+          }
         }
       }
     } else if (remainingAudio.isNotEmpty) {
@@ -517,22 +589,25 @@ class LibraryScanner {
             onProgress,
           );
         } else {
-          final meta = await AudioMetadataParser.parseFile(file.path);
-          await _saveSingleFileBook(
-            root: root,
-            bookDir: dir,
-            track: _ScannedTrack(file: file, meta: meta),
-            imageFiles: imageFiles,
-            cleanAlbumPrefixes: cleanAlbumPrefixes,
-            contentHashOverride: singleHash,
-            isSharedFolder: hasCueSibling,
-            discoveredBookIds: discoveredBookIds,
-            onProgress: onProgress,
-          );
+          final meta = await _readMetaOrProtect(file, dir, failedDirs);
+          if (meta != null) {
+            await _saveSingleFileBook(
+              root: root,
+              bookDir: dir,
+              track: _ScannedTrack(file: file, meta: meta),
+              imageFiles: imageFiles,
+              cleanAlbumPrefixes: cleanAlbumPrefixes,
+              contentHashOverride: singleHash,
+              isSharedFolder: hasCueSibling,
+              discoveredBookIds: discoveredBookIds,
+              onProgress: onProgress,
+            );
+          }
         }
       } else {
         final multiFileCandidates = <_ScannedTrack>[];
         var sawStandalone = false;
+        var partUnreadable = false;
         for (final file in remainingAudio) {
           final ext = p.extension(file.path).toLowerCase();
           final singleBookId = _stableId('${root.id}|file|${file.path}');
@@ -554,7 +629,15 @@ class LibraryScanner {
             }
           }
 
-          final meta = await AudioMetadataParser.parseFile(file.path);
+          final meta = await _readMetaOrProtect(file, dir, failedDirs);
+          if (meta == null) {
+            if (ext == '.m4b') {
+              sawStandalone = true;
+            } else {
+              partUnreadable = true;
+            }
+            continue;
+          }
           final track = _ScannedTrack(file: file, meta: meta);
           if (track.meta.chapters.isNotEmpty || ext == '.m4b') {
             sawStandalone = true;
@@ -587,7 +670,9 @@ class LibraryScanner {
           }
         }
 
-        if (multiFileCandidates.isNotEmpty) {
+        // With a part unreadable we can't tell which book it belongs to, so
+        // saving would drop chapters or split the book. Leave them untouched.
+        if (multiFileCandidates.isNotEmpty && !partUnreadable) {
           // Group by Album tag if multiple distinct albums live in the same folder.
           final byAlbum = <String, List<_ScannedTrack>>{};
           for (final t in multiFileCandidates) {
@@ -684,7 +769,7 @@ class LibraryScanner {
     ExtractedAudioMetadata? parsedMeta,
   }) async {
     final meta =
-        parsedMeta ?? await AudioMetadataParser.parseFile(pairedAudio.path);
+        parsedMeta ?? await _readMetadata(pairedAudio.path);
     final cueChapters = meta.durationMs > 0
         ? finalizeChapterDurations(
             [
@@ -1122,7 +1207,8 @@ class LibraryScanner {
         parts.add(
           '${file.path}:${stat.size}:${stat.modified.millisecondsSinceEpoch}',
         );
-      } catch (_) {
+      } catch (e) {
+        vlog('scan', 'Could not stat ${file.path}', e);
         parts.add(file.path);
       }
     }

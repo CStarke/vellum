@@ -31,7 +31,7 @@ class LocalGroupListenRelay {
   }
 
   Future<void> stop() async {
-    for (final room in _rooms.values) {
+    for (final room in _rooms.values.toList()) {
       for (final client in [...room.clients]) {
         await client.socket.close();
       }
@@ -279,7 +279,9 @@ class LocalGroupListenRelay {
   static void _send(WebSocket socket, Map<String, dynamic> payload) {
     try {
       socket.add(jsonEncode(payload));
-    } catch (_) {}
+    } catch (_) {
+      // Socket already closed; onDone removes the client.
+    }
   }
 }
 
@@ -299,7 +301,9 @@ class _RelayRoom {
       if (c == except) continue;
       try {
         c.socket.add(encoded);
-      } catch (_) {}
+      } catch (_) {
+        // Socket already closed; onDone removes the client.
+      }
     }
   }
 }

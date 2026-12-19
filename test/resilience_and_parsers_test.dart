@@ -407,8 +407,10 @@ void main() {
         db: db,
         coverCacheDirPath: p.join(tempDir.path, 'covers'),
       );
-      final count = await scanner.scanRoot(root, cleanAlbumPrefixes: true);
-      expect(count, 0);
+      await expectLater(
+        scanner.scanRoot(root, cleanAlbumPrefixes: true),
+        throwsA(isA<FileSystemException>()),
+      );
       expect(await db.getBookWithDetails('kept_book'), isNotNull);
     });
   });

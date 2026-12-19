@@ -294,6 +294,7 @@ class VellumAudioHandler extends BaseAudioHandler {
 
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<PlayerException>? _errorSub;
   StreamSubscription<int?>? _idxSub;
   StreamSubscription<Duration?>? _durSub;
   StreamSubscription<AppSettings>? _settingsSub;
@@ -318,6 +319,62 @@ class VellumAudioHandler extends BaseAudioHandler {
     });
     _commandQueue = next;
     return next;
+  }
+
+  /// Queues [action] without waiting for it. [_enqueue] logs any failure, so
+  /// the error is only dropped here because there is nobody to receive it.
+  void _enqueueDetached(Future<void> Function() action) =>
+      unawaited(_enqueue(action).catchError((Object _, StackTrace _) {}));
+
+  // One player error reaches every derived stream; identical messages collapse
+  // into a single debug log entry.
+  void _logStreamError(Object e, StackTrace _) =>
+      vlog('player', 'Player stream error', e);
+
+  /// The player reported an error outside of loading, e.g. the next chapter's
+  /// file is missing. Without handling, the app would look like it's still
+  /// playing while silent.
+  Future<void> _onPlayerError(PlayerException error) async {
+    vlog('player', 'Playback error', error);
+    // Load failures are reported by _prepareSourceLocked.
+    if (_disposed || !_sourceReady) return;
+    final bookId = _currentBook?.book.id;
+    // Some decoders report recoverable glitches as errors and keep playing, so
+    // let the player settle, then only step in if it is no longer advancing.
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (_disposed) return;
+    final settledPosition = _player.position;
+    await Future<void>.delayed(const Duration(milliseconds: 1000));
+    if (_disposed) return;
+    _enqueueDetached(() async {
+      if (!_sourceReady ||
+          _currentBook?.book.id != bookId ||
+          _player.processingState != ProcessingState.idle ||
+          _player.position != settledPosition) {
+        return;
+      }
+      // Unprepared, so pressing play reloads the file from the current spot.
+      _sourceReady = false;
+      _wasPlaying = false;
+      _smartRewind.markPaused();
+      await _player.pause();
+      final snap = _snapshot;
+      _setSnapshot(
+        ActivePlaybackSnapshot(
+          book: _currentBook,
+          timeline: _timeline,
+          currentChapterIndex: snap.currentChapterIndex,
+          positionInChapterMs: snap.positionInChapterMs,
+          globalPositionMs: snap.globalPositionMs,
+          isPlaying: false,
+          isLoading: false,
+          playbackSpeed: _currentSpeed,
+          errorMessage: 'Playback stopped: the audio file could not be read. '
+              'Check that it is still available, then press play to retry.',
+        ),
+      );
+      _publishAudioServiceState();
+    });
   }
 
   static Future<VellumAudioHandler> create(
@@ -387,7 +444,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         _settings = updated;
         _publishAudioServiceState();
       },
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
     );
     _booksSub = _db.bookChanges.listen(
       (changedBookIds) {
@@ -398,17 +455,14 @@ class VellumAudioHandler extends BaseAudioHandler {
         final activeId = _currentBook?.book.id;
         if (activeId == null) return;
         if (changedBookIds == null || changedBookIds.contains(activeId)) {
-          unawaited(
-            _enqueue(() => _syncActiveBookFromDbLocked(activeId))
-                .catchError((Object _, StackTrace _) {}),
-          );
+          _enqueueDetached(() => _syncActiveBookFromDbLocked(activeId));
         }
       },
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
     );
     _posSub = _player.positionStream.listen(
       _onPositionTick,
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
     );
     _stateSub = _player.playerStateStream.listen(
       (playerState) {
@@ -416,39 +470,34 @@ class VellumAudioHandler extends BaseAudioHandler {
         if (playerState.processingState == ProcessingState.completed) {
           _wasPlaying = false;
           _smartRewind.reset();
-          unawaited(
-            _enqueue(_handleBookCompletedLocked)
-                .catchError((Object _, StackTrace _) {}),
-          );
+          _enqueueDetached(_handleBookCompletedLocked);
         } else if (playerState.playing) {
           _wasPlaying = true;
         } else if (_wasPlaying) {
           _wasPlaying = false;
           _smartRewind.markPaused();
-          unawaited(
-            _enqueue(() => _persistCurrentSpotLocked(force: true))
-                .catchError((Object _, StackTrace _) {}),
-          );
+          _enqueueDetached(() => _persistCurrentSpotLocked(force: true));
         }
         _syncOutputs(publishMediaItem: false);
       },
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
+    );
+    _errorSub = _player.errorStream.listen(
+      _onPlayerError,
+      onError: _logStreamError,
     );
     _idxSub = _player.currentIndexStream.listen(
       _handleChapterIndexChanged,
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
     );
     _durSub = _player.durationStream.listen(
       (dur) {
         if (!_sourceReady || _disposed || dur == null || dur.inMilliseconds <= 0) {
           return;
         }
-        unawaited(
-          _enqueue(() => _maybeSyncMeasuredDurationLocked(dur.inMilliseconds))
-              .catchError((Object _, StackTrace _) {}),
-        );
+        _enqueueDetached(() => _maybeSyncMeasuredDurationLocked(dur.inMilliseconds));
       },
-      onError: (Object _, StackTrace _) {},
+      onError: _logStreamError,
     );
     if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
       unawaited(_bindAudioSessionStreams());
@@ -460,19 +509,14 @@ class VellumAudioHandler extends BaseAudioHandler {
       final session = await AudioSession.instance;
       if (_disposed) return;
       _noisySub = session.becomingNoisyEventStream.listen((_) {
-        unawaited(
-          _enqueue(() => _pauseForInterruptionLocked(rememberForResume: false))
-              .catchError((Object _, StackTrace _) {}),
-        );
+        _enqueueDetached(() => _pauseForInterruptionLocked(rememberForResume: false));
       });
       _interruptionSub = session.interruptionEventStream.listen((event) {
-        unawaited(
-          _enqueue(() => _handleAudioInterruptionLocked(event))
-              .catchError((Object _, StackTrace _) {}),
-        );
+        _enqueueDetached(() => _handleAudioInterruptionLocked(event));
       });
-    } catch (_) {
-      // AudioSession unavailable in unit test environments.
+    } catch (e) {
+      // Without these, unplugging headphones or a phone call won't pause.
+      vlog('audio', 'Could not listen for audio interruptions', e);
     }
   }
 
@@ -588,10 +632,7 @@ class VellumAudioHandler extends BaseAudioHandler {
         _duckSafetyTimer?.cancel();
         _duckSafetyTimer = Timer(const Duration(seconds: 10), () {
           if (!_disposed && _duckedForInterruption) {
-            unawaited(
-              _enqueue(_restoreDuckVolumeLocked)
-                  .catchError((Object _, StackTrace _) {}),
-            );
+            _enqueueDetached(_restoreDuckVolumeLocked);
           }
         });
         await _player.setVolume(_duckVolume);
@@ -837,6 +878,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     } catch (e) {
       if (_disposed) return false;
       _sourceReady = false;
+      vlog('player', 'Could not open "${details.book.displayTitle}"', e);
       final rawErr = e.toString();
       final isPermError =
           rawErr.contains('EACCES') || rawErr.contains('Permission denied');
@@ -1345,10 +1387,7 @@ class VellumAudioHandler extends BaseAudioHandler {
 
     final now = DateTime.now().millisecondsSinceEpoch;
     if (playing && now - _lastPersistedAtMs >= _persistIntervalMs) {
-      unawaited(
-        _enqueue(() => _persistCurrentSpotLocked())
-            .catchError((Object _, StackTrace _) {}),
-      );
+      _enqueueDetached(() => _persistCurrentSpotLocked());
     }
   }
 
@@ -1358,10 +1397,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     if (timeline == null || idx == null || timeline.isSingleFile) return;
     final clamped = idx.clamp(0, timeline.chapters.length - 1);
     if (_handleActiveChapterTransition(clamped)) {
-      unawaited(
-        _enqueue(() => _persistCurrentSpotLocked(force: true))
-            .catchError((Object _, StackTrace _) {}),
-      );
+      _enqueueDetached(() => _persistCurrentSpotLocked(force: true));
     }
   }
 
@@ -1603,7 +1639,12 @@ class VellumAudioHandler extends BaseAudioHandler {
   Future<void> disposeHandler() async {
     if (_disposed) return;
     await _commandQueue.catchError((Object _, StackTrace _) {});
-    await _persistCurrentSpotLocked(force: true);
+    try {
+      await _persistCurrentSpotLocked(force: true);
+    } catch (e) {
+      // Still release the player and streams below.
+      vlog('player', 'Saving the final position failed', e);
+    }
     _disposed = true;
     _duckSafetyTimer?.cancel();
     _duckSafetyTimer = null;
@@ -1611,6 +1652,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     await _booksSub?.cancel();
     await _posSub?.cancel();
     await _stateSub?.cancel();
+    await _errorSub?.cancel();
     await _idxSub?.cancel();
     await _durSub?.cancel();
     await _interruptionSub?.cancel();

@@ -6,6 +6,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../../core/utils/debug_log.dart';
+
 /// Signs cover image paths published through Android's `CoverArtProvider`.
 ///
 /// The provider is exported (Android Auto and System UI must read artwork from
@@ -41,7 +43,8 @@ class CoverUriSigner {
       await file.parent.create(recursive: true);
       await file.writeAsBytes(bytes, flush: true);
       _key = bytes;
-    } catch (_) {
+    } catch (e) {
+      vlog('app', 'Could not load the cover signing key', e);
       // Without a key, covers are simply not published to other processes.
       _key = null;
     }

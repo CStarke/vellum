@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../../core/utils/debug_log.dart';
 import 'parser_utils.dart';
 
 class VorbisFlacParser {
@@ -174,7 +175,9 @@ class VorbisFlacParser {
             coverBytes = parsed.$1;
             coverExt = parsed.$2;
           }
-        } catch (_) {}
+        } catch (e) {
+          vlog('scan', 'Ignored malformed embedded cover in $filePath', e);
+        }
       }
 
       // Read last 64KB for last OggS granule position.

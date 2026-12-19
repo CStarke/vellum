@@ -11,6 +11,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../core/db/vellum_database.dart';
 import '../core/models/audiobook.dart';
+import '../core/utils/debug_log.dart';
 import '../features/group_listen/group_listen_controller.dart';
 import '../features/library/library_scanner.dart';
 import '../features/library/metadata_parser.dart';
@@ -286,7 +287,9 @@ class LibraryController {
       if (!await Permission.notification.isGranted) {
         await Permission.notification.request();
       }
-    } catch (_) {}
+    } catch (e) {
+      vlog('app', 'Notification permission request failed', e);
+    }
   }
 
   Future<String?> pickAndAddLibraryFolder() async {
@@ -403,17 +406,28 @@ class LibraryController {
               );
         },
       );
+      final skipped = scanner.unreadableDirs;
+      ok = skipped.isEmpty;
       _ref.read(scanStatusProvider.notifier).setStatus(
             ScanStatus(
               isScanning: false,
               booksFound: count,
               currentLabel: 'Indexed $count audiobook${count == 1 ? '' : 's'}',
+              error: ok
+                  ? null
+                  : "Couldn't read everything in "
+                      '${skipped.map(p.basename).join(', ')}. '
+                      'Existing books there were left unchanged.',
             ),
           );
     } catch (e) {
       ok = false;
+      vlog('scan', 'Scan of ${root.path} failed', e);
+      final reason = e is FileSystemException && e.osError == null
+          ? '${e.message}.'
+          : '$e';
       _ref.read(scanStatusProvider.notifier).setStatus(
-            ScanStatus(isScanning: false, error: 'Scan failed: $e'),
+            ScanStatus(isScanning: false, error: 'Scan failed: $reason'),
           );
     } finally {
       _activeScan = null;
@@ -429,14 +443,16 @@ class LibraryController {
     for (final root in roots) {
       final ok = await scanRoot(root, forceFullRescan: forceFullRescan);
       if (!ok) {
-        errors.add(root.label);
+        // Keep the specific reason: the next root's scan overwrites the status.
+        final reason = _ref.read(scanStatusProvider).error ?? 'Scan failed';
+        errors.add(roots.length == 1 ? reason : '${root.label}: $reason');
       }
     }
     if (errors.isNotEmpty) {
       _ref.read(scanStatusProvider.notifier).setStatus(
             ScanStatus(
               isScanning: false,
-              error: 'Scan failed for: ${errors.join(', ')}',
+              error: errors.join('\n'),
             ),
           );
     }
@@ -622,10 +638,18 @@ class LibraryController {
       db: db,
       coverCacheDirPath: _ref.read(coverCacheDirProvider),
     );
-    await scanner.reparseBooks(
+    final skipped = await scanner.reparseBooks(
       detailsList,
       cleanAlbumPrefixes: settings.cleanAlbumPrefixes,
     );
+    if (skipped.isNotEmpty) {
+      _ref.read(scanStatusProvider.notifier).setStatus(
+            ScanStatus(
+              error: "Couldn't re-read the files for ${skipped.join(', ')}, "
+                  'so nothing was changed there. Check the files are available.',
+            ),
+          );
+    }
   }
 
   Future<void> openAndPlayBook(
@@ -678,8 +702,11 @@ Future<bool> _canOpenFileOrListDir(String path) async {
     // EACCES (13) or EPERM (1) indicates Android Scoped Storage denial.
     final code = e.osError?.errorCode;
     if (code == 13 || code == 1) return false;
+    // Not a permission problem; the scan or player reports the real error.
+    vlog('app', 'Storage probe failed for $path', e);
     return true;
-  } catch (_) {
+  } catch (e) {
+    vlog('app', 'Storage probe failed for $path', e);
     return true;
   }
 }
@@ -702,7 +729,8 @@ Future<bool> ensureAndroidStorageReadPermission({String? probePath}) async {
     if (!hasMediaPerm) return false;
     if (probePath == null) return true;
     return await _canOpenFileOrListDir(probePath);
-  } catch (_) {
+  } catch (e) {
+    vlog('app', 'Storage permission check failed', e);
     return false;
   }
 }
