@@ -343,6 +343,28 @@ class VellumDatabase {
     };
   }
 
+  /// The audio files of each book stored for [folderPath].
+  Future<List<({String bookId, String title, Set<String> files})>>
+      getBookFilesInFolder(String rootId, String folderPath) async {
+    final rows = await _db.rawQuery(
+      'SELECT DISTINCT b.id, b.display_title, c.file_path '
+      'FROM books b JOIN chapters c ON c.book_id = b.id '
+      'WHERE b.root_id = ? AND b.folder_path = ?',
+      [rootId, folderPath],
+    );
+    final titles = <String, String>{};
+    final files = <String, Set<String>>{};
+    for (final row in rows) {
+      final id = row['id']! as String;
+      titles[id] = row['display_title']! as String;
+      (files[id] ??= {}).add(row['file_path']! as String);
+    }
+    return [
+      for (final MapEntry(:key, :value) in files.entries)
+        (bookId: key, title: titles[key]!, files: value),
+    ];
+  }
+
   /// Upserts a scanned book and replaces its chapter index while preserving
   /// playback progress, bookmarks, and any user metadata overrides.
   Future<void> upsertScannedBook(Book book, List<Chapter> chapters) async {

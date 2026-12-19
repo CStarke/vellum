@@ -610,6 +610,29 @@ class LibraryScanner {
           }
         }
       } else {
+        // .m4b files are books of their own and are checked one by one below.
+        final loose = [
+          for (final f in remainingAudio)
+            if (p.extension(f.path).toLowerCase() != '.m4b') f,
+        ];
+        final unchanged = await _unchangedLooseBooks(
+          root: root,
+          dir: dir,
+          loose: loose,
+          imageFiles: imageFiles,
+          cleanAlbumPrefixes: cleanAlbumPrefixes,
+          existingIndex: existingIndex,
+        );
+        for (final book in unchanged) {
+          _recordDiscoveredBook(
+            discoveredBookIds,
+            book.bookId,
+            book.title,
+            onProgress,
+          );
+        }
+        final unchangedPaths = {for (final book in unchanged) ...book.files};
+
         final multiFileCandidates = <_ScannedTrack>[];
         String albumOf(_ScannedTrack t) {
           final album = t.meta.album?.trim() ?? '';
@@ -620,6 +643,7 @@ class LibraryScanner {
         var sawStandalone = false;
         var partUnreadable = false;
         for (final file in remainingAudio) {
+          if (unchangedPaths.contains(file.path)) continue;
           final ext = p.extension(file.path).toLowerCase();
           final singleBookId = _stableId('${root.id}|file|${file.path}');
           String? singleHash;
@@ -1237,6 +1261,40 @@ class LibraryScanner {
       }
     }
     return _stableId(parts.join('|'));
+  }
+
+  /// The books made from the [loose] files of [dir], if none of those files
+  /// changed since the last scan, so their tags need not be read again.
+  ///
+  /// All or nothing: a new or changed file could belong to any of the books, so
+  /// then this returns none and the whole folder is read and grouped afresh.
+  Future<List<({String bookId, String title, Set<String> files})>>
+      _unchangedLooseBooks({
+    required LibraryRoot root,
+    required Directory dir,
+    required List<File> loose,
+    required List<File> imageFiles,
+    required bool cleanAlbumPrefixes,
+    required Map<String, ({String contentHash, String? coverPath})>
+        existingIndex,
+  }) async {
+    if (loose.isEmpty || existingIndex.isEmpty) return const [];
+    final byPath = {for (final f in loose) f.path: f};
+    final unclaimed = byPath.keys.toSet();
+    final books = <({String bookId, String title, Set<String> files})>[];
+    for (final book in await db.getBookFilesInFolder(root.id, dir.path)) {
+      if (!book.files.every(byPath.containsKey)) continue;
+      final hash = await _computeContentHash(
+        [for (final path in book.files) byPath[path]!, ...imageFiles],
+        cleanAlbumPrefixes: cleanAlbumPrefixes,
+      );
+      if (!await _canSkipBook(book.bookId, hash, existingIndex)) continue;
+      // Two books sharing a file means the folder needs sorting out.
+      if (!unclaimed.containsAll(book.files)) return const [];
+      unclaimed.removeAll(book.files);
+      books.add(book);
+    }
+    return unclaimed.isEmpty ? books : const [];
   }
 
   Future<bool> _canSkipBook(
