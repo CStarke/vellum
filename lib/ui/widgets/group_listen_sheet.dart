@@ -1,11 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/models/audiobook.dart';
+import '../../core/utils/debug_log.dart';
 import '../../features/group_listen/group_listen_controller.dart';
 import '../../features/group_listen/sync_protocol.dart';
 import '../../state/vellum_providers.dart';
@@ -22,6 +23,8 @@ Future<void> showGroupListenSheet(
   );
 }
 
+const String _defaultName = 'Listener';
+
 class _GroupListenSheet extends ConsumerStatefulWidget {
   const _GroupListenSheet({this.initialInvite});
 
@@ -32,78 +35,96 @@ class _GroupListenSheet extends ConsumerStatefulWidget {
 }
 
 class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
-  late final TextEditingController _relayController;
+  late final SettingsNotifier _settings;
   late final TextEditingController _joinController;
+  final _nameController = TextEditingController();
+  final _nameFocus = FocusNode();
+
+  /// The saved name, or null until settings have loaded.
+  String? _savedName;
+  String? _inviteCode;
   bool _busy = false;
   bool _copiedFeedback = false;
 
   @override
   void initState() {
     super.initState();
-    final savedRelay = ref.read(settingsProvider).value?.groupRelayUrl ?? '';
-    final parsedInvite = widget.initialInvite == null
-        ? null
-        : parseRoomInvite(widget.initialInvite!);
-    final initialRelay = savedRelay.trim().isNotEmpty
-        ? savedRelay.trim()
-        : (parsedInvite?.relayUrl ?? '');
-    _relayController = TextEditingController(text: initialRelay);
-    _joinController = TextEditingController(
-      text: widget.initialInvite?.trim() ?? '',
+    _settings = ref.read(settingsProvider.notifier);
+    final invite = widget.initialInvite;
+    _inviteCode = invite == null ? null : parseRoomInvite(invite)?.roomCode;
+    _joinController = TextEditingController(text: _inviteCode ?? '');
+    _nameFocus.addListener(() {
+      if (!_nameFocus.hasFocus) unawaited(_commitName());
+    });
+    ref.listenManual(
+      settingsProvider.select((s) => s.value?.listenerName),
+      (_, name) {
+        if (name == null) return;
+        final firstLoad = _savedName == null;
+        _savedName = name;
+        if (firstLoad || !_nameFocus.hasFocus) {
+          // The default name shows as the hint, inviting people to set one.
+          _nameController.text = name == _defaultName ? '' : name;
+        }
+      },
+      fireImmediately: true,
     );
   }
 
   @override
   void dispose() {
-    _relayController.dispose();
+    // Covers swiping the sheet away mid-edit. Providers can't change while the
+    // widget tree is being torn down, so save just after.
+    final commit = _commitName;
+    final name = _nameController.text;
+    Future.microtask(() => commit(name));
+    _nameFocus.dispose();
+    _nameController.dispose();
     _joinController.dispose();
     super.dispose();
   }
 
-  Future<void> _persistRelayIfChanged(String raw) async {
-    final trimmed = raw.trim();
-    final current = ref.read(settingsProvider).value?.groupRelayUrl ?? '';
-    if (trimmed == current) return;
-    await ref.read(settingsProvider.notifier).patch(
-          (s) => s.copyWith(
-            groupRelayUrl: trimmed,
-            clearGroupRelayUrl: trimmed.isEmpty,
-          ),
-        );
+  Future<void> _commitName([String? text]) async {
+    final saved = _savedName;
+    if (saved == null) return;
+    final trimmed = (text ?? _nameController.text).trim();
+    final name = trimmed.isEmpty ? _defaultName : trimmed;
+    if (name == saved) return;
+    _savedName = name;
+    try {
+      await _settings.patch((s) => s.copyWith(listenerName: name));
+    } catch (e) {
+      vlog('party', 'Saving the display name failed', e);
+    }
   }
 
-  Future<void> _startRoom() async {
+  Future<void> _run(Future<void> Function() action) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      final relayUrl = _relayController.text.trim();
-      await _persistRelayIfChanged(relayUrl);
-      await ref
-          .read(groupListenControllerProvider)
-          .startRoom(relayUrl: relayUrl);
+      await _commitName();
+      await action();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _joinRoom() async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      final invite = _joinController.text.trim();
-      final fallbackRelay = _relayController.text.trim();
-      await _persistRelayIfChanged(fallbackRelay);
-      await ref.read(groupListenControllerProvider).joinRoom(
-            inviteInput: invite,
-            fallbackRelayUrl: fallbackRelay.isEmpty ? null : fallbackRelay,
-          );
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
+  Future<void> _startRoom() =>
+      _run(() => ref.read(groupListenControllerProvider).startRoom());
 
-  Future<void> _copyLink(String link) async {
-    await Clipboard.setData(ClipboardData(text: link));
+  Future<void> _joinRoom() => _run(() {
+        final code = _joinController.text.trim();
+        // A tapped link also says which relay its room is on, so use all of it
+        // unless a different code was typed over it.
+        final invite =
+            code == _inviteCode ? widget.initialInvite! : code;
+        return ref
+            .read(groupListenControllerProvider)
+            .joinRoom(inviteInput: invite);
+      });
+
+  Future<void> _copyCode(String code) async {
+    await Clipboard.setData(ClipboardData(text: code));
     if (!mounted) return;
     setState(() => _copiedFeedback = true);
     Future<void>.delayed(const Duration(seconds: 2), () {
@@ -215,6 +236,7 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
                   accent: accent,
                   groupState: groupState,
                   matchedBook: matchedBook,
+                  books: books,
                 ),
             ],
           ),
@@ -231,150 +253,80 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: VellumPalette.surfaceElevated,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: VellumPalette.hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Sync Relay URL',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: VellumPalette.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Your Cloudflare Worker address (leave blank if joining by full invite link).',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: VellumPalette.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _relayController,
-                keyboardType: TextInputType.url,
-                autocorrect: false,
-                onSubmitted: _persistRelayIfChanged,
-                decoration: InputDecoration(
-                  hintText: 'https://vellum-sync-relay.<you>.workers.dev',
-                  isDense: true,
-                  filled: true,
-                  fillColor: VellumPalette.bg,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: const BorderSide(color: VellumPalette.hairline),
-                  ),
-                ),
-              ),
-            ],
+        TextField(
+          controller: _nameController,
+          focusNode: _nameFocus,
+          textCapitalization: TextCapitalization.words,
+          textInputAction: TextInputAction.done,
+          inputFormatters: [LengthLimitingTextInputFormatter(40)],
+          decoration: const InputDecoration(
+            labelText: 'Your name',
+            hintText: _defaultName,
+            floatingLabelBehavior: FloatingLabelBehavior.always,
           ),
         ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: VellumPalette.surfaceElevated,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: VellumPalette.hairline),
-          ),
-          child: Column(
+        const SizedBox(height: 14),
+        IntrinsicHeight(
+          child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                playbackBook == null
-                    ? 'Open an audiobook to start a room'
-                    : 'Host "${playbackBook.book.displayTitle}"',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: VellumPalette.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Create a room link so friends with the same book stay synced.',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: VellumPalette.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                onPressed: (_busy || playbackBook == null) ? null : _startRoom,
-                icon: const Icon(Icons.podcasts_rounded, size: 18),
-                label: const Text('Start Room'),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: VellumPalette.surfaceElevated,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: VellumPalette.hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Join a Room',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: VellumPalette.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Paste an invite link or enter a 6-character room code.',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: VellumPalette.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _joinController,
-                      autocorrect: false,
-                      onSubmitted: (_) => _joinRoom(),
-                      decoration: InputDecoration(
-                        hintText: 'Code or https://.../r/XXXXXX',
-                        isDense: true,
-                        filled: true,
-                        fillColor: VellumPalette.bg,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide:
-                              const BorderSide(color: VellumPalette.hairline),
-                        ),
+              // Without a book (opened from an invite link) joining is all you
+              // can do.
+              if (playbackBook != null) ...[
+                Expanded(
+                  // Level with the code box's fill, inside its faint border.
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 1),
+                    child: FilledButton(
+                      onPressed: _busy ? null : _startRoom,
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text('Start a party', maxLines: 1),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  FilledButton(
-                    onPressed: _busy ? null : _joinRoom,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: accent.withValues(alpha: 0.18),
-                      foregroundColor: accent,
+                ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10),
+                  child: Center(
+                    child: Text(
+                      'or',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: VellumPalette.textSecondary,
+                      ),
                     ),
-                    child: const Text('Join'),
                   ),
-                ],
+                ),
+              ],
+              Expanded(
+                child: TextField(
+                  controller: _joinController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textCapitalization: TextCapitalization.characters,
+                  textInputAction: TextInputAction.go,
+                  inputFormatters: [_RoomCodeFormatter()],
+                  onSubmitted: (_) => _joinRoom(),
+                  decoration: InputDecoration(
+                    hintText: 'Room code',
+                    suffixIconConstraints: const BoxConstraints.tightFor(
+                      width: 44,
+                      height: 36,
+                    ),
+                    suffixIcon: IconButton(
+                      tooltip: 'Join',
+                      padding: EdgeInsets.zero,
+                      onPressed: _busy ? null : _joinRoom,
+                      color: accent,
+                      icon: const Icon(Icons.arrow_forward_rounded, size: 20),
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
@@ -388,249 +340,160 @@ class _GroupListenSheetState extends ConsumerState<_GroupListenSheet> {
     required Color accent,
     required GroupListenState groupState,
     required BookWithDetails? matchedBook,
+    required List<BookWithDetails> books,
   }) {
+    final code = groupState.roomCode ?? '';
     final shareLink = groupState.shareLink;
     final roomState = groupState.roomState;
+    final errorColor = Theme.of(context).colorScheme.error;
+    final showBook = roomState != null &&
+        !isClearBookMatch(books, matchedBook?.book.id, roomState);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: accent.withValues(alpha: 0.10),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: accent.withValues(alpha: 0.35)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'ROOM CODE',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.1,
-                            color: VellumPalette.textSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          groupState.roomCode ?? '',
-                          style: vellumDisplayStyle.copyWith(
-                            fontSize: 24,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 3,
-                            color: accent,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Text(
-                    '${groupState.memberCount} ${groupState.memberCount == 1 ? 'listener' : 'listeners'}',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: VellumPalette.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-              if (groupState.activityMessage != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  groupState.activityMessage!,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    color: VellumPalette.textPrimary,
+        Row(
+          children: [
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  code,
+                  style: vellumDisplayStyle.copyWith(
+                    fontSize: 28,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 3,
+                    color: accent,
                   ),
                 ),
-              ],
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  if (shareLink != null) ...[
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () => _copyLink(shareLink),
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                        ),
-                        icon: Icon(
-                          _copiedFeedback
-                              ? Icons.check_rounded
-                              : Icons.copy_rounded,
-                          size: 16,
-                        ),
-                        label: Text(
-                          _copiedFeedback ? 'Copied' : 'Copy',
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: () =>
-                            _shareLink(shareLink, roomState?.bookTitle),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                        ),
-                        icon: const Icon(Icons.share_rounded, size: 16),
-                        label: const Text(
-                          'Share',
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  OutlinedButton(
-                    onPressed: () =>
-                        ref.read(groupListenControllerProvider).leaveRoom(),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      foregroundColor: Theme.of(context).colorScheme.error,
-                    ),
-                    child: const Text(
-                      'Leave',
-                      maxLines: 1,
-                      softWrap: false,
-                    ),
-                  ),
-                ],
               ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: VellumPalette.surfaceElevated,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: VellumPalette.hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'YOUR LOCAL COPY',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.0,
-                            color: VellumPalette.textSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          matchedBook?.book.displayTitle ??
-                              'No book matched yet',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: matchedBook != null
-                                ? VellumPalette.textPrimary
-                                : Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-                        if (roomState != null &&
-                            roomState.bookTitle.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            'Room: ${roomState.bookTitle}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: VellumPalette.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: () => _pickMatchedBook(
-                      roomState,
-                      groupState.matchedBookId,
-                    ),
-                    child: const Text('Pick Book'),
-                  ),
-                ],
+            ),
+            IconButton(
+              tooltip: _copiedFeedback ? 'Copied' : 'Copy code',
+              onPressed: () => _copyCode(code),
+              icon: Icon(
+                _copiedFeedback ? Icons.check_rounded : Icons.copy_rounded,
+                size: 20,
               ),
-            ],
-          ),
+            ),
+            if (shareLink != null)
+              IconButton(
+                tooltip: 'Share invite link',
+                onPressed: () => _shareLink(shareLink, roomState?.bookTitle),
+                icon: const Icon(Icons.share_rounded, size: 20),
+              ),
+          ],
         ),
         if (groupState.members.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+          const SizedBox(height: 4),
+          Text.rich(
+            TextSpan(
+              children: [
+                for (final (i, member) in groupState.members.indexed) ...[
+                  if (i > 0)
+                    const TextSpan(
+                      text: '  ·  ',
+                      style: TextStyle(color: VellumPalette.textMuted),
+                    ),
+                  if (member.clientId == groupState.clientId)
+                    TextSpan(
+                      text: '${member.name} (You)',
+                      style: TextStyle(color: accent),
+                    )
+                  else if (member.online)
+                    TextSpan(text: member.name)
+                  else
+                    TextSpan(
+                      text: '${member.name} (reconnecting…)',
+                      style: const TextStyle(color: VellumPalette.textMuted),
+                    ),
+                ],
+              ],
+            ),
+            style: const TextStyle(
+              fontSize: 14,
+              height: 1.4,
+              fontWeight: FontWeight.w600,
+              color: VellumPalette.textPrimary,
+            ),
+          ),
+        ],
+        if (groupState.activityMessage != null) ...[
+          const SizedBox(height: 6),
+          Text(
+            groupState.activityMessage!,
+            style: const TextStyle(
+              fontSize: 12.5,
+              color: VellumPalette.textSecondary,
+            ),
+          ),
+        ],
+        if (showBook) ...[
+          const SizedBox(height: 6),
+          Row(
             children: [
-              for (final member in groupState.members)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: VellumPalette.surfaceElevated,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: VellumPalette.hairline),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        member.online
-                            ? Icons.headphones_rounded
-                            : Icons.wifi_off_rounded,
-                        size: 13,
-                        color: member.clientId == groupState.clientId
-                            ? accent
-                            : VellumPalette.textSecondary,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        member.clientId == groupState.clientId
-                            ? '${member.name} (You)'
-                            : member.online
-                                ? member.name
-                                : '${member.name} · reconnecting…',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: member.online
-                              ? VellumPalette.textPrimary
-                              : VellumPalette.textSecondary,
-                        ),
-                      ),
-                    ],
+              Expanded(
+                child: Text(
+                  matchedBook != null
+                      ? 'Playing: ${matchedBook.book.displayTitle}'
+                      : roomState.bookTitle.isEmpty
+                          ? 'No matching book'
+                          : 'No match for "${roomState.bookTitle}"',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: matchedBook != null
+                        ? VellumPalette.textPrimary
+                        : errorColor,
                   ),
                 ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () =>
+                    _pickMatchedBook(roomState, groupState.matchedBookId),
+                child: Text(matchedBook != null ? 'Change' : 'Pick book'),
+              ),
             ],
           ),
         ],
+        const SizedBox(height: 14),
+        OutlinedButton(
+          onPressed: () => ref.read(groupListenControllerProvider).leaveRoom(),
+          style: OutlinedButton.styleFrom(foregroundColor: errorColor),
+          child: const Text('Leave'),
+        ),
       ],
+    );
+  }
+}
+
+/// Uppercases and keeps only what a room code can contain.
+class _RoomCodeFormatter extends TextInputFormatter {
+  static const _length = 6;
+
+  static String _clean(String raw) =>
+      raw.toUpperCase().replaceAll(RegExp('[^A-Z0-9]'), '');
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final cleaned = _clean(newValue.text);
+    final text =
+        cleaned.length > _length ? cleaned.substring(0, _length) : cleaned;
+    final cursor = newValue.selection.end;
+    final offset = cursor < 0
+        ? text.length
+        : _clean(newValue.text.substring(0, cursor)).length;
+    return TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(
+        offset: offset > text.length ? text.length : offset,
+      ),
     );
   }
 }

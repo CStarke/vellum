@@ -34,6 +34,8 @@ class VellumDatabase {
     if (!_settingsChanged.isClosed) _settingsChanged.add(settings);
   }
 
+  // app_settings.group_relay_url is no longer used (the relay is built in); the
+  // column stays so existing databases need no migration.
   static const int _schemaVersion = 8;
 
   static OpenDatabaseOptions _buildOptions({bool enableWal = false}) =>
@@ -755,6 +757,55 @@ class VellumDatabase {
       return rows.isEmpty ? null : rows.first['book_id'] as String?;
     });
     _notifyBooksChanged(bookId != null ? {bookId} : null);
+  }
+
+  // --- Backup restore ---
+
+  /// Applies an imported backup in one transaction, so a failure partway leaves
+  /// the library exactly as it was. Never deletes anything.
+  Future<void> applyRestore({
+    required List<PlaybackStateRecord> states,
+    required List<Bookmark> bookmarks,
+    required List<RestoredBookMetadata> metadata,
+    AppSettings? settings,
+  }) async {
+    await _db.transaction((txn) async {
+      for (final m in metadata) {
+        await txn.update(
+          'books',
+          {
+            'display_title': m.displayTitle,
+            'author': m.author,
+            'narrator': m.narrator,
+            'series_name': m.seriesName,
+            'series_index': m.seriesIndex,
+            'cover_path': m.coverPath,
+            'has_custom_metadata': 1,
+          },
+          where: 'id = ?',
+          whereArgs: [m.bookId],
+        );
+      }
+      for (final state in states) {
+        await txn.insert(
+          'playback_states',
+          state.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final bookmark in bookmarks) {
+        await txn.insert('bookmarks', bookmark.toMap());
+      }
+      if (settings != null) {
+        await txn.insert(
+          'app_settings',
+          settings.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+    _notifyBooksChanged();
+    if (settings != null) _notifySettingsChanged(settings);
   }
 
   // --- Settings ---

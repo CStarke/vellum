@@ -420,21 +420,54 @@ class VellumAudioHandler extends BaseAudioHandler {
         _settings = await _db.getSettings();
         final last = await _db.getMostRecentlyPlayedBook();
         if (last != null && last.chapters.isNotEmpty) {
-          _currentBook = last;
-          _timeline = BookTimeline(last.chapters);
-          final target =
-              _timeline!.fromGlobalMs(last.playbackState?.globalPositionMs ?? 0);
-          _lastChapterIdx = target.chapterIndex;
-          _currentSpeed = normalizePlaybackSpeed(
-            last.playbackState?.playbackSpeed ?? 1.0,
-          );
-          _sourceReady = false;
-          _wasPlaying = false;
-          _smartRewind.markColdRestore(globalPositionMs: target.globalPositionMs);
-          _syncOutputs(explicitTarget: target, isLoading: false);
+          _showSavedSpotLocked(last);
         } else {
           _publishAudioServiceState();
         }
+      });
+
+  /// Shows [details] paused at its saved position without loading audio; the
+  /// next play() loads it from there.
+  void _showSavedSpotLocked(BookWithDetails details) {
+    _currentBook = details;
+    _timeline = BookTimeline(details.chapters);
+    final target =
+        _timeline!.fromGlobalMs(details.playbackState?.globalPositionMs ?? 0);
+    _lastChapterIdx = target.chapterIndex;
+    _currentSpeed = normalizePlaybackSpeed(
+      details.playbackState?.playbackSpeed ?? 1.0,
+    );
+    _sourceReady = false;
+    _wasPlaying = false;
+    _smartRewind.markColdRestore(globalPositionMs: target.globalPositionMs);
+    _syncOutputs(explicitTarget: target, isLoading: false, clearError: true);
+  }
+
+  /// Pauses, then runs [apply] with no other playback command able to save a
+  /// position in between. [apply] imports a backup and returns the IDs of books
+  /// whose position it changed, so the open book can move to its new spot
+  /// instead of later overwriting it with the old one.
+  Future<void> runLibraryRestore(Future<Set<String>> Function() apply) =>
+      _enqueue(() async {
+        if (_player.playing || _wasPlaying) {
+          _wasPlaying = false;
+          _smartRewind.markPaused();
+          await _player.pause();
+        }
+        _pausedByInterruption = false;
+        await _persistCurrentSpotLocked(force: true);
+        _syncOutputs(publishMediaItem: false);
+
+        final movedIds = await apply();
+
+        final activeId = _currentBook?.book.id;
+        if (activeId != null && !movedIds.contains(activeId)) return;
+        final details = activeId == null
+            ? await _db.getMostRecentlyPlayedBook()
+            : await _db.getBookWithDetails(activeId);
+        if (_disposed || details == null || details.chapters.isEmpty) return;
+        _sleepTimer.cancel();
+        _showSavedSpotLocked(details);
       });
 
   void _bindStreams() {
@@ -1476,12 +1509,20 @@ class VellumAudioHandler extends BaseAudioHandler {
     final allChaptersMeasured =
         timeline.chapters.every((c) => c.durationMs > 0);
 
+    // Saves also happen when nothing was played (e.g. the app going to the
+    // background while paused). Those must not count as listening, or this
+    // device would wrongly look more recent than an imported backup.
+    final previous = book.playbackState;
+    final movedSinceSave = explicitTarget != null ||
+        previous == null ||
+        previous.globalPositionMs != globalMs;
+
     final record = PlaybackStateRecord(
       bookId: bookId,
       currentChapterId: ch.id,
       positionInChapterMs: posInCh,
       globalPositionMs: globalMs,
-      lastPlayedAtMs: now,
+      lastPlayedAtMs: movedSinceSave ? now : previous.lastPlayedAtMs,
       isFinished: markFinished ||
           (allChaptersMeasured &&
               timeline.totalDurationMs > 0 &&

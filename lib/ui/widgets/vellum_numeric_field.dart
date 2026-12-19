@@ -69,8 +69,6 @@ class VellumNumericField extends StatelessWidget {
           onSubmitted: onSubmitted == null ? null : (_) => onSubmitted!(),
           onTapOutside: (_) => FocusScope.of(context).unfocus(),
           decoration: InputDecoration(
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             suffixText: suffixText,
             suffixStyle: const TextStyle(
               color: VellumPalette.textMuted,

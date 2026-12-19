@@ -112,6 +112,7 @@ class GroupListenController extends ChangeNotifier {
     WebSocketChannelFactory? channelFactory,
     PartyKeepaliveBridge? keepaliveBridge,
     int Function()? nowEpochMs,
+    this.relayUrl = defaultRelayUrl,
     this.heartbeatInterval = const Duration(seconds: 10),
     this.pongTimeout = const Duration(seconds: 18),
     this.pausedIdleSleepTimeout = const Duration(hours: 2),
@@ -139,6 +140,9 @@ class GroupListenController extends ChangeNotifier {
   final WebSocketChannelFactory _channelFactory;
   final PartyKeepaliveBridge _keepaliveBridge;
   final int Function() _nowEpochMs;
+
+  /// Relay for new rooms and bare room codes; invite links carry their own.
+  final String relayUrl;
   final Duration heartbeatInterval;
   final Duration pongTimeout;
   final Duration pausedIdleSleepTimeout;
@@ -226,7 +230,7 @@ class GroupListenController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> startRoom({required String relayUrl}) async {
+  Future<bool> startRoom() async {
     final snap = _handler.currentSnapshot;
     final book = snap.book;
     if (book == null) {
@@ -237,16 +241,6 @@ class GroupListenController extends ChangeNotifier {
     }
 
     final code = generateRoomCode();
-    final wsUri = buildRelayWebSocketUri(relayUrl, code);
-    if (wsUri == null) {
-      _updateState(
-        _state.copyWith(
-          errorMessage: 'Enter a valid Sync Relay URL in Settings or below.',
-        ),
-      );
-      return false;
-    }
-
     await leaveRoom();
     _manualLeave = false;
     _hasBeenWelcomed = false;
@@ -257,7 +251,7 @@ class GroupListenController extends ChangeNotifier {
       GroupListenState(
         status: GroupListenStatus.connecting,
         roomCode: code,
-        relayUrl: relayUrl.trim(),
+        relayUrl: relayUrl,
         clientId: clientId,
         matchedBookId: book.book.id,
         roomState: _pendingInitialHostState,
@@ -267,24 +261,13 @@ class GroupListenController extends ChangeNotifier {
     return true;
   }
 
-  Future<bool> joinRoom({
-    required String inviteInput,
-    String? fallbackRelayUrl,
-  }) async {
+  Future<bool> joinRoom({required String inviteInput}) async {
     final parsed = parseRoomInvite(inviteInput);
-    if (parsed == null) {
+    final relay = parsed?.relayUrl ?? relayUrl;
+    if (parsed == null ||
+        buildRelayWebSocketUri(relay, parsed.roomCode) == null) {
       _updateState(
-        _state.copyWith(errorMessage: 'Enter a valid room link or code.'),
-      );
-      return false;
-    }
-
-    final relay = parsed.relayUrl ?? fallbackRelayUrl ?? readSettings().groupRelayUrl;
-    if (relay == null || buildRelayWebSocketUri(relay, parsed.roomCode) == null) {
-      _updateState(
-        _state.copyWith(
-          errorMessage: 'Missing Sync Relay URL. Set it in Settings or paste the full room link.',
-        ),
+        _state.copyWith(errorMessage: 'Enter a valid room code.'),
       );
       return false;
     }
@@ -485,10 +468,7 @@ class GroupListenController extends ChangeNotifier {
       if (showError) {
         _updateState(
           _state.copyWith(
-            errorMessage: _formatRelayError(
-              e,
-              relayUrl.isNotEmpty ? relayUrl : uri.host,
-            ),
+            errorMessage: _formatRelayError(e),
           ),
         );
       }
@@ -504,13 +484,13 @@ class GroupListenController extends ChangeNotifier {
     }
   }
 
-  static String _formatRelayError(Object error, String enteredUrl) {
+  static String _formatRelayError(Object error) {
     final text = error.toString();
     if (text.contains('Failed host lookup') ||
         text.contains('No address associated with hostname')) {
-      return "Can't reach $enteredUrl. Check your Sync relay URL link, your internet connection, or switch off restricted public Wi-Fi.";
+      return "Can't reach the Listening Party server. Check your internet connection, or switch off restricted public Wi-Fi.";
     }
-    return 'Unable to reach relay: $text';
+    return 'Unable to reach the Listening Party server: $text';
   }
 
   Future<void> _closeSocket() async {

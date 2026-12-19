@@ -22,6 +22,7 @@ This file tracks completed milestones and remaining work across Vellum's develop
 - [x] **Sleep timer** (timed countdown + `+5m` + "Chapter" end-of-chapter mode)
 - [x] **Collection views** (`Inline`, `Shelf` wood plank with gilt bookend `+N`, `Stack` card piles, animated expand/collapse, `Group Singles`)
 - [x] **Manual book & batch metadata editing UI** (`BookDetailScreen` metadata overrides + multi-select `BatchEditBooksDialog` with auto-numbering)
+- [x] **Library backup** (export/import progress, bookmarks, book edits, covers and settings as one `.vellum` file, matched across devices)
 - [ ] **Title cleaning rule editor** (customizable prefix/regex rules beyond built-in defaults)
 - ~~**Audio enhancements**~~ *(skipped by user preference)*
 - ~~**Listening history & stats**~~ *(skipped by user preference)*

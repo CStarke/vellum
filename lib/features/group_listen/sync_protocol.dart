@@ -92,6 +92,15 @@ class RoomPlaybackState {
   }
 }
 
+/// The Listening Party relay every room uses (`relay/`, on Cloudflare).
+///
+/// For testing against a local `tool/relay.dart`, build with
+/// `--dart-define=VELLUM_RELAY_URL=ws://<ip>:<port>`.
+const String defaultRelayUrl = String.fromEnvironment(
+  'VELLUM_RELAY_URL',
+  defaultValue: 'https://vellum-sync-relay.cjstar.workers.dev',
+);
+
 class ParsedRoomInvite {
   const ParsedRoomInvite({
     required this.roomCode,
@@ -115,7 +124,7 @@ String generateRoomCode([math.Random? rng]) {
   return List.generate(6, (_) => alphabet[r.nextInt(alphabet.length)]).join();
 }
 
-/// Normalizes a user-configured relay base URL (`http/https/ws/wss`) to a
+/// Normalizes a relay base URL (`http/https/ws/wss`) to a
 /// WebSocket URI targeting `/ws?room=...`.
 Uri? buildRelayWebSocketUri(String rawRelayUrl, String roomCode) {
   final code = normalizeRoomCode(roomCode);
@@ -513,4 +522,19 @@ List<BookMatchCandidate> matchLocalBooks(
     );
   });
   return results;
+}
+
+/// Whether [matchedBookId] is the only local book that closely matches the
+/// room's, so there is no need to ask which copy to play.
+bool isClearBookMatch(
+  List<BookWithDetails> books,
+  String? matchedBookId,
+  RoomPlaybackState room,
+) {
+  final close = matchLocalBooks(
+    books,
+    remoteTitle: room.bookTitle,
+    remoteDurationMs: room.totalDurationMs,
+  ).where((c) => c.isHighConfidence).toList();
+  return close.length == 1 && close.single.book.book.id == matchedBookId;
 }

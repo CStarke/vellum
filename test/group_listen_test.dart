@@ -554,9 +554,36 @@ void main() {
       expect(controller.state.errorMessage, isNull);
     });
 
+    test('room codes use the built-in relay; links keep their own', () async {
+      final uris = <Uri>[];
+      final controller = GroupListenController(
+        audioHandler: _StubAudioHandler(),
+        loadLibraryBooks: () async => const [],
+        readSettings: () => const AppSettings(),
+        channelFactory: (uri) {
+          uris.add(uri);
+          return _StubChannel(readyFuture: Future.value());
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.joinRoom(inviteInput: 'abc123');
+      expect(
+        controller.state.shareLink,
+        'https://vellum-sync-relay.cjstar.workers.dev/r/ABC123',
+      );
+      await controller.joinRoom(inviteInput: 'https://other.example.com/r/XYZ789');
+      expect([for (final u in uris) u.toString()], [
+        'wss://vellum-sync-relay.cjstar.workers.dev/ws?room=ABC123',
+        'wss://other.example.com/ws?room=XYZ789',
+      ]);
+      await controller.leaveRoom();
+    });
+
     test('formats DNS lookup failures concisely', () async {
       final handler = _StubAudioHandler();
       final controller = GroupListenController(
+        relayUrl: 'https://custom-relay.example.com',
         audioHandler: handler,
         loadLibraryBooks: () async => const [],
         readSettings: () => const AppSettings(),
@@ -574,13 +601,12 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'ABC123',
-        fallbackRelayUrl: 'https://custom-relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
 
       expect(
         controller.state.errorMessage,
-        "Can't reach https://custom-relay.example.com. Check your Sync relay URL link, your internet connection, or switch off restricted public Wi-Fi.",
+        "Can't reach the Listening Party server. Check your internet connection, or switch off restricted public Wi-Fi.",
       );
       await controller.leaveRoom();
       expect(handler.listeningPartyStates, [true, false]);
@@ -591,6 +617,7 @@ void main() {
       addTearDown(handler.closeStreams);
       final bridge = _RecordingKeepaliveBridge();
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: bridge,
         loadLibraryBooks: () async => const [],
@@ -601,7 +628,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'ROOM42',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       expect(bridge.syncCalls.last.active, isTrue);
@@ -620,6 +646,7 @@ void main() {
       var connectCount = 0;
       final channels = <_StubChannel>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: bridge,
         nowEpochMs: () => fakeNow,
@@ -638,7 +665,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'WDOG12',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       expect(connectCount, 1);
@@ -685,6 +711,7 @@ void main() {
       var fakeNow = 10000;
       final channels = <_StubChannel>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: bridge,
         nowEpochMs: () => fakeNow,
@@ -703,7 +730,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'REBASE',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       channels.first.emitServerJson({
@@ -933,6 +959,7 @@ void main() {
       held = true;
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final controller = GroupListenController(
+        relayUrl: 'ws://127.0.0.1:$port',
         audioHandler: handler,
         loadLibraryBooks: () async => [book],
         readSettings: () => const AppSettings(listenerName: 'Alex'),
@@ -945,7 +972,6 @@ void main() {
       );
       await controller.joinRoom(
         inviteInput: 'XYZ789',
-        fallbackRelayUrl: 'ws://127.0.0.1:$port',
       );
       await matchedFuture;
 
@@ -996,6 +1022,7 @@ void main() {
       var loads = 0;
       final channels = <_StubChannel>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: _RecordingKeepaliveBridge(),
         loadLibraryBooks: () async {
@@ -1023,7 +1050,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'MATCH1',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       final ch = channels.single;
@@ -1172,6 +1198,7 @@ void main() {
       final channels = <_StubChannel>[];
       final sent = <Map<String, dynamic>>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: _RecordingKeepaliveBridge(),
         resumeVerifyTimeout: const Duration(milliseconds: 40),
@@ -1203,7 +1230,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'HEALTH',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       channels.single.emitServerJson({
@@ -1238,6 +1264,7 @@ void main() {
       addTearDown(handler.closeStreams);
       final channels = <_StubChannel>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: _RecordingKeepaliveBridge(),
         loadLibraryBooks: () async => const [],
@@ -1252,7 +1279,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'TYPO99',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       channels.single.emitServerJson({'type': 'room_not_found'});
@@ -1267,6 +1293,7 @@ void main() {
       addTearDown(handler.closeStreams);
       final sent = <String>[];
       final controller = GroupListenController(
+        relayUrl: 'https://relay.example.com',
         audioHandler: handler,
         keepaliveBridge: _RecordingKeepaliveBridge(),
         loadLibraryBooks: () async => const [],
@@ -1281,7 +1308,6 @@ void main() {
 
       await controller.joinRoom(
         inviteInput: 'CLOSE1',
-        fallbackRelayUrl: 'https://relay.example.com',
       );
       await Future<void>.delayed(Duration.zero);
       expect(controller.state.status, GroupListenStatus.connecting);

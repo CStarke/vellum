@@ -201,6 +201,27 @@ class BookMetadataBatchPatch {
   final Map<String, String>? seriesIndicesByBookId;
 }
 
+/// Hand-edited details restored onto one book from a backup.
+class RestoredBookMetadata {
+  const RestoredBookMetadata({
+    required this.bookId,
+    required this.displayTitle,
+    this.author,
+    this.narrator,
+    this.seriesName,
+    this.seriesIndex,
+    this.coverPath,
+  });
+
+  final String bookId;
+  final String displayTitle;
+  final String? author;
+  final String? narrator;
+  final String? seriesName;
+  final String? seriesIndex;
+  final String? coverPath;
+}
+
 class Chapter {
   const Chapter({
     required this.id,
@@ -404,7 +425,6 @@ class AppSettings {
     this.libraryGroupStyle = LibraryGroupStyle.inline,
     this.groupSingleBooks = false,
     this.listenerName = 'Listener',
-    this.groupRelayUrl,
   });
 
   final int skipBackSeconds;
@@ -416,7 +436,6 @@ class AppSettings {
   final LibraryGroupStyle libraryGroupStyle;
   final bool groupSingleBooks;
   final String listenerName;
-  final String? groupRelayUrl;
 
   AppSettings copyWith({
     int? skipBackSeconds,
@@ -428,11 +447,8 @@ class AppSettings {
     LibraryGroupStyle? libraryGroupStyle,
     bool? groupSingleBooks,
     String? listenerName,
-    String? groupRelayUrl,
-    bool clearGroupRelayUrl = false,
   }) {
     final trimmedName = listenerName?.trim();
-    final trimmedRelay = groupRelayUrl?.trim();
     return AppSettings(
       skipBackSeconds: skipBackSeconds ?? this.skipBackSeconds,
       skipForwardSeconds: skipForwardSeconds ?? this.skipForwardSeconds,
@@ -445,11 +461,6 @@ class AppSettings {
       listenerName: trimmedName != null && trimmedName.isNotEmpty
           ? trimmedName
           : (listenerName != null ? 'Listener' : this.listenerName),
-      groupRelayUrl: clearGroupRelayUrl
-          ? null
-          : (trimmedRelay != null
-              ? (trimmedRelay.isEmpty ? null : trimmedRelay)
-              : this.groupRelayUrl),
     );
   }
 
@@ -464,12 +475,10 @@ class AppSettings {
         'library_group_style': libraryGroupStyle.dbValue,
         'group_single_books': groupSingleBooks ? 1 : 0,
         'listener_name': listenerName,
-        'group_relay_url': groupRelayUrl,
       };
 
   factory AppSettings.fromMap(Map<String, Object?> map) {
     final rawName = ((map['listener_name'] as String?) ?? '').trim();
-    final rawRelay = ((map['group_relay_url'] as String?) ?? '').trim();
     return AppSettings(
       skipBackSeconds: (map['skip_back_seconds'] as int?) ?? 15,
       skipForwardSeconds: (map['skip_forward_seconds'] as int?) ?? 15,
@@ -483,7 +492,6 @@ class AppSettings {
           LibraryGroupStyle.fromDb(map['library_group_style'] as String?),
       groupSingleBooks: ((map['group_single_books'] as int?) ?? 0) == 1,
       listenerName: rawName.isEmpty ? 'Listener' : rawName,
-      groupRelayUrl: rawRelay.isEmpty ? null : rawRelay,
     );
   }
 
@@ -499,8 +507,7 @@ class AppSettings {
           libraryGroupBy == other.libraryGroupBy &&
           libraryGroupStyle == other.libraryGroupStyle &&
           groupSingleBooks == other.groupSingleBooks &&
-          listenerName == other.listenerName &&
-          groupRelayUrl == other.groupRelayUrl;
+          listenerName == other.listenerName;
 
   @override
   int get hashCode => Object.hash(
@@ -513,7 +520,6 @@ class AppSettings {
         libraryGroupStyle,
         groupSingleBooks,
         listenerName,
-        groupRelayUrl,
       );
 }
 

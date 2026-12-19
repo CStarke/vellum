@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'inset_focus_border.dart';
+
 class VellumPalette {
   static const Color bg = Color(0xFF14110F);
   static const Color surface = Color(0xFF1E1916);
@@ -42,6 +44,10 @@ ThemeData buildVellumTheme(String accentPreset) {
     outline: VellumPalette.hairline,
   );
 
+  final fieldBorder = InsetFocusBorder(
+    borderRadius: BorderRadius.circular(10),
+    borderSide: const BorderSide(color: VellumPalette.hairline),
+  );
   return ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
@@ -93,20 +99,13 @@ ThemeData buildVellumTheme(String accentPreset) {
       filled: true,
       fillColor: VellumPalette.bg,
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
       labelStyle: const TextStyle(color: VellumPalette.textSecondary),
       hintStyle: const TextStyle(color: VellumPalette.textMuted, fontSize: 13),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: VellumPalette.hairline),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: VellumPalette.hairline),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: accent, width: 1.5),
+      border: fieldBorder,
+      enabledBorder: fieldBorder,
+      focusedBorder: fieldBorder.copyWith(
+        highlight: BorderSide(color: accent, width: 1.5),
       ),
     ),
   );

@@ -575,8 +575,8 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
                         onChanged: (_) => setState(() {}),
                         decoration: const InputDecoration(
                           contentPadding: EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
+                            horizontal: 12,
+                            vertical: 11,
                           ),
                         ),
                       ),

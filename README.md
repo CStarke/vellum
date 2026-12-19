@@ -38,8 +38,9 @@ A local-first, warm dark minimalist audiobook player for **Android** and **Windo
 - `lib/main.dart` — App bootstrap (`VellumDatabase.open()`, `VellumAudioHandler.create()`, `AppLifecycleListener` spot-saving + Listening Party resume check, `app_links` `vellum://listen` deep links).
 - `lib/core/models/audiobook.dart` — Domain models (`LibraryRoot`, `Book`, `Chapter`, `PlaybackStateRecord`, `Bookmark`, `AppSettings`, `BookWithDetails`, `LibraryGroupBy`, `LibraryGroupStyle`).
 - `lib/core/db/vellum_database.dart` — SQLite persistence (`_schemaVersion = 8`, `WAL` mode, `sqflite` on mobile, `sqflite_common_ffi` on desktop).
-- `lib/core/utils/` — `debug_log.dart` (in-memory ring buffer behind Settings → Troubleshooting → Copy debug log; use `vlog(tag, message, [error])` instead of silently swallowing errors), `library_grouping.dart` (Series/Author/Narrator grouping + `Group Singles`), `time_format.dart`, `title_cleaner.dart`.
+- `lib/core/utils/` — `debug_log.dart` (in-memory ring buffer behind Settings → App Data → Copy debug log; use `vlog(tag, message, [error])` instead of silently swallowing errors), `library_grouping.dart` (Series/Author/Narrator grouping + `Group Singles`), `time_format.dart`, `title_cleaner.dart`.
 - `lib/features/library/` — `metadata_parser.dart`, `library_scanner.dart`, and pure-Dart binary parsers under `parsers/`.
+- `lib/features/backup/` — `backup_file.dart` (versioned `.vellum` zip: `backup.json` + `covers/`) and `backup_service.dart` (export, book matching, restore plan). `lib/state/backup_controller.dart` adds file dialogs and the player hand-off; `lib/ui/widgets/backup_settings_card.dart` is the Settings UI.
 - `lib/features/player/`:
   - `book_timeline.dart` — Continuous multi-file & single-file chapter timeline math + chapter-boundary skip math.
   - `vellum_audio_handler.dart` — `just_audio` + `audio_service` + `audio_session` (`just_audio_media_kit` on Windows), dynamic `androidStopForegroundOnPause` switching during Listening Parties, Android Auto `MediaBrowserService` queue/browse handlers, notification ducking during Listening Parties, smart rewind, and sleep timer orchestration.
@@ -55,7 +56,7 @@ A local-first, warm dark minimalist audiobook player for **Android** and **Windo
   - `kotlin/dev/vellum/vellum/` — `MainActivity.kt`, `CoverArtProvider.kt`, `PartyKeepaliveController.kt` (partial `WakeLock` + `WifiLock` + debounced `ConnectivityManager.NetworkCallback` held for the whole party; no separate foreground service).
 - `relay/` — Cloudflare Worker + Hibernating WebSocket Durable Object (`src/index.ts`, `wrangler.toml`, `package.json`) serving `/ws?room=...`, `/r/:code`, `/health`. Liveness: every message stamps the socket; an alarm sweeps every 10s and drops sockets silent for 30s. Abrupt closes get a 20s reconnect grace (shown as "reconnecting"); explicit `leave` is immediate. Rejoining evicts older sockets for the same `clientId`, joins to unstarted rooms get `room_not_found`, pings with a stale `lastSeq` get the current `room_state` (`catchUp: true`), and heartbeats can't un-pause a paused room.
 - `tool/relay.dart` — Pure-Dart `LocalGroupListenRelay` used by tests and optional local LAN sync.
-- `test/` — `android_auto_test.dart`, `batch_book_metadata_test.dart`, `book_timeline_test.dart`, `group_listen_test.dart`, `library_grouping_test.dart`, `metadata_and_scanner_test.dart`, `resilience_and_parsers_test.dart`, `sleep_timer_test.dart`, `smart_rewind_test.dart`, `title_cleaner_test.dart`, `widget_test.dart`.
+- `test/` — `android_auto_test.dart`, `backup_test.dart`, `batch_book_metadata_test.dart`, `book_timeline_test.dart`, `group_listen_test.dart`, `library_grouping_test.dart`, `metadata_and_scanner_test.dart`, `resilience_and_parsers_test.dart`, `sleep_timer_test.dart`, `smart_rewind_test.dart`, `title_cleaner_test.dart`, `widget_test.dart`.
 
 ---
 
@@ -68,9 +69,12 @@ A local-first, warm dark minimalist audiobook player for **Android** and **Windo
 3. **Cover art provider is signature-gated:**
    - `CoverArtProvider` must stay exported (Android Auto / System UI read artwork cross-process), so it only serves paths carrying `sig` = hex HMAC-SHA256(per-install key, exact path). Dart (`lib/features/player/cover_uri_signer.dart`, initialised in `main()` before any `MediaItem` is published) creates the 32-byte key at `<app support dir>/cover_uri_key` (= `Context.filesDir`), which the provider reads. Any new code that builds cover `content://` URIs must go through `resolveCoverArtUri`.
 4. **Library scans never delete on doubt:** deleting a book cascades to its progress and bookmarks, so a scan that finds zero books in a root that has books throws instead, and books under folders that failed to list (or multi-disc books with an unreadable disc folder) are kept untouched. The same goes for unreadable files: `AudioMetadataParser.parseFile` throws `UnreadableAudioFileException` when a file can't be read (as opposed to having bad tags, which yields empty metadata), and the scanner must then leave that book alone rather than save blank titles and chapters over it.
-5. **Cloudflare Relay (`relay/`):**
+5. **Backups match books by content, not ID:** book and chapter IDs hash absolute paths, so they differ between devices. Import matches on identical ID + files, then file names + length, then title + length, and reports anything ambiguous instead of guessing. The most recently played side wins, bookmarks merge by ID, edits only fill books not edited locally, and nothing is deleted. `VellumAudioHandler.runLibraryRestore` must wrap any restore so the open book can't save its old position over the imported one. Bump `BackupCodec.version` only for changes older versions can't read.
+6. **Cloudflare Relay (`relay/`):**
+   - The relay URL is built in (`defaultRelayUrl` in `sync_protocol.dart`), with no user setting. To test against `tool/relay.dart`, build with `--dart-define=VELLUM_RELAY_URL=ws://<ip>:<port>`. Invite links carry their own relay address.
+   - Abuse limits (constants in `src/index.ts`, connection limit in `wrangler.toml`) are set far above real use: 120 connection attempts/min per address (fails open), a 300-message burst refilling at 2/s per socket, 16 KB messages, 100 sockets per room. Exceeding one closes that socket only; the app reconnects and resyncs. Test with `cd relay; npm test` (runs a local relay). `tool/relay.dart` does not model them.
    - Whenever `relay/src/index.ts` changes, redeploy via `cd relay; npx wrangler deploy`. Note `relay/node_modules/` and `.wrangler/` are gitignored.
-6. **SDK & Flutter / Test Notes:**
+7. **SDK & Flutter / Test Notes:**
    - Flutter `3.50.1` / Dart `3.14.0` (Scoop at `C:\Users\cjsta\scoop\apps\flutter\current\bin`), Android SDK API `36`/`37` (`compileSdk = 37`).
    - Uses `package:material_ui/material_ui.dart` and `flutter_riverpod` `3.5.0`.
    - `VellumAudioHandler.create()` skips `AudioService.init` on Windows and uses `just_audio_media_kit`.

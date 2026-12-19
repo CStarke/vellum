@@ -50,6 +50,8 @@ dependencies:
   just_audio_media_kit: ^2.1.0
   media_kit_libs_windows_audio: ^1.0.9
   crypto: ^3.0.8
+  # Zip container for library backups (.vellum files).
+  archive: ^4.7.1
   web_socket_channel: ^3.0.3
   app_links: ^7.2.2
   share_plus: ^13.3.1
