@@ -509,7 +509,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Edit Book Info'), findsOneWidget);
-    expect(find.text('Choose Cover'), findsOneWidget);
+    expect(find.text('Add cover'), findsOneWidget);
     expect(find.text('Reset to file tags'), findsNothing);
     expect(find.text('Reset'), findsOneWidget);
     final resetRect = tester.getRect(find.text('Reset'));
@@ -1737,9 +1737,9 @@ void main() {
     expect(find.text('Edit 2 Books'), findsOneWidget);
     // Narrator is shared across both selected books; Author is mixed.
     expect(find.text('Shared Reader'), findsOneWidget);
-    expect(find.text('Mixed — keep existing'), findsAtLeastNWidgets(1));
+    expect(find.text('Multiple values'), findsAtLeastNWidgets(1));
 
-    // Edit Author + Series (leaving Narrator unchecked so Shared Reader stays).
+    // Edit Author + Series (leaving Narrator alone so Shared Reader stays).
     await tester.enterText(
       find.widgetWithText(TextField, 'Author'),
       'J.K. Rowling',
@@ -1750,9 +1750,9 @@ void main() {
     );
     await tester.pump();
 
-    // Enable Auto-number Book # and change Start at from 1 -> 4.
-    await tester.ensureVisible(find.text('Auto-number Book #'));
-    await tester.tap(find.text('Auto-number Book #'));
+    // Enable Number in order and change Start at from 1 -> 4.
+    await tester.ensureVisible(find.text('Number in order'));
+    await tester.tap(find.text('Number in order'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.widgetWithText(TextField, '1'));
     await tester.enterText(
@@ -1771,8 +1771,14 @@ void main() {
       find.descendant(of: previewList, matching: find.text('5')),
       findsOneWidget,
     );
-    await tester.ensureVisible(find.byTooltip('Move up').last);
-    await tester.tap(find.byTooltip('Move up').last);
+    final lastHandle = find.byIcon(Icons.drag_handle_rounded).last;
+    await tester.ensureVisible(lastHandle);
+    await tester.pumpAndSettle();
+    await tester.timedDrag(
+      lastHandle,
+      const Offset(0, -70),
+      const Duration(milliseconds: 400),
+    );
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Save'));

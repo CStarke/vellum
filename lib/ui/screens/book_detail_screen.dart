@@ -6,9 +6,9 @@ import '../../core/utils/time_format.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
-import '../widgets/batch_edit_books_dialog.dart';
 import '../widgets/book_cover.dart';
 import '../widgets/bookmark_sheet.dart';
+import '../widgets/edit_book_info_dialog.dart';
 import '../widgets/mini_player_bar.dart';
 import 'now_playing_screen.dart';
 
@@ -77,7 +77,7 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
           actions: [
             IconButton(
               tooltip: 'Edit info',
-              onPressed: () => _showEditMetadataDialog(context, details.book),
+              onPressed: () => runEditBookInfoFlow(context, ref, details.book),
               icon: const Icon(Icons.edit_outlined),
             ),
           ],
@@ -467,193 +467,6 @@ class _BookDetailScreenState extends ConsumerState<BookDetailScreen> {
               startGlobalMs: startGlobalMs,
             ),
       );
-
-  Future<void> _showEditMetadataDialog(
-    BuildContext context,
-    Book book,
-  ) async {
-    final result = await showDialog<_MetadataEditResult>(
-      context: context,
-      builder: (_) => _EditBookMetadataDialog(
-        book: book,
-        onPickCover: () =>
-            ref.read(libraryControllerProvider).pickCoverImage(),
-      ),
-    );
-    if (result == null || !context.mounted) return;
-    final controller = ref.read(libraryControllerProvider);
-    if (result.resetToTags) {
-      await controller.resetBookMetadata(book);
-    } else {
-      await controller.updateBookMetadata(
-        book: book,
-        displayTitle: result.displayTitle,
-        author: result.author,
-        narrator: result.narrator,
-        seriesName: result.seriesName,
-        seriesIndex: result.seriesIndex,
-        coverPath: result.coverPath,
-      );
-    }
-  }
-}
-
-class _MetadataEditResult {
-  const _MetadataEditResult({
-    this.displayTitle = '',
-    this.author,
-    this.narrator,
-    this.seriesName,
-    this.seriesIndex,
-    this.coverPath,
-    this.resetToTags = false,
-  });
-
-  final String displayTitle;
-  final String? author;
-  final String? narrator;
-  final String? seriesName;
-  final String? seriesIndex;
-  final String? coverPath;
-  final bool resetToTags;
-}
-
-class _EditBookMetadataDialog extends StatefulWidget {
-  const _EditBookMetadataDialog({
-    required this.book,
-    required this.onPickCover,
-  });
-
-  final Book book;
-  final Future<String?> Function() onPickCover;
-
-  @override
-  State<_EditBookMetadataDialog> createState() =>
-      _EditBookMetadataDialogState();
-}
-
-class _EditBookMetadataDialogState extends State<_EditBookMetadataDialog> {
-  late final TextEditingController _titleController;
-  late final TextEditingController _authorController;
-  late final TextEditingController _narratorController;
-  late final TextEditingController _seriesNameController;
-  late final TextEditingController _seriesIndexController;
-  late String? _coverPath;
-
-  @override
-  void initState() {
-    super.initState();
-    _titleController = TextEditingController(text: widget.book.displayTitle);
-    _authorController = TextEditingController(text: widget.book.author ?? '');
-    _narratorController =
-        TextEditingController(text: widget.book.narrator ?? '');
-    _seriesNameController =
-        TextEditingController(text: widget.book.seriesName ?? '');
-    _seriesIndexController =
-        TextEditingController(text: widget.book.seriesIndex ?? '');
-    _coverPath = widget.book.coverPath;
-  }
-
-  @override
-  void dispose() {
-    _titleController.dispose();
-    _authorController.dispose();
-    _narratorController.dispose();
-    _seriesNameController.dispose();
-    _seriesIndexController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(
-        'Edit Book Info',
-        style: vellumDisplayStyle.copyWith(
-          fontSize: 21,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _titleController,
-              decoration: const InputDecoration(labelText: 'Title'),
-              textCapitalization: TextCapitalization.words,
-              textInputAction: TextInputAction.next,
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _authorController,
-              decoration: const InputDecoration(labelText: 'Author'),
-              textCapitalization: TextCapitalization.words,
-              textInputAction: TextInputAction.next,
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _narratorController,
-              decoration: const InputDecoration(labelText: 'Narrator'),
-              textCapitalization: TextCapitalization.words,
-              textInputAction: TextInputAction.next,
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _seriesNameController,
-                    decoration: const InputDecoration(labelText: 'Series'),
-                    textCapitalization: TextCapitalization.words,
-                    textInputAction: TextInputAction.next,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _seriesIndexController,
-                    decoration: const InputDecoration(labelText: 'Book #'),
-                    textInputAction: TextInputAction.done,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            VellumCoverPickerRow(
-              coverPath: _coverPath,
-              onPick: () async {
-                final picked = await widget.onPickCover();
-                if (picked != null && mounted) {
-                  setState(() => _coverPath = picked);
-                }
-              },
-              onClear: () => setState(() => _coverPath = null),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        VellumEditDialogActions(
-          onReset: () => Navigator.of(context).pop(
-            const _MetadataEditResult(resetToTags: true),
-          ),
-          onCancel: () => Navigator.of(context).pop(),
-          onSave: () => Navigator.of(context).pop(
-            _MetadataEditResult(
-              displayTitle: _titleController.text,
-              author: _authorController.text,
-              narrator: _narratorController.text,
-              seriesName: _seriesNameController.text,
-              seriesIndex: _seriesIndexController.text,
-              coverPath: _coverPath,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 class _TabHeaderDelegate extends SliverPersistentHeaderDelegate {

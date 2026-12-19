@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,111 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/audiobook.dart';
 import '../../state/vellum_providers.dart';
 import '../theme/vellum_theme.dart';
-
-/// Shared cover picker row with thumbnail preview and clear button for
-/// single-book and batch metadata edit dialogs.
-class VellumCoverPickerRow extends StatelessWidget {
-  const VellumCoverPickerRow({
-    super.key,
-    required this.coverPath,
-    required this.onPick,
-    required this.onClear,
-    this.isCleared = false,
-    this.clearTooltip = 'Clear cover',
-    this.leading,
-  });
-
-  final String? coverPath;
-  final VoidCallback onPick;
-  final VoidCallback onClear;
-  final bool isCleared;
-  final String clearTooltip;
-  final Widget? leading;
-
-  @override
-  Widget build(BuildContext context) {
-    final label = isCleared
-        ? 'Cover cleared'
-        : (coverPath != null ? 'Change Cover' : 'Choose Cover');
-    return Row(
-      children: [
-        ?leading,
-        if (coverPath != null) ...[
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: Image.file(
-              File(coverPath!),
-              width: 38,
-              height: 38,
-              fit: BoxFit.cover,
-              cacheWidth: 128,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
-          ),
-          const SizedBox(width: 8),
-        ],
-        Expanded(
-          child: OutlinedButton.icon(
-            onPressed: onPick,
-            icon: const Icon(Icons.image_outlined, size: 17),
-            label: Text(label),
-          ),
-        ),
-        if (coverPath != null || isCleared) ...[
-          const SizedBox(width: 6),
-          IconButton(
-            tooltip: clearTooltip,
-            onPressed: onClear,
-            icon: const Icon(Icons.hide_image_outlined),
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-/// Shared Reset / Cancel / Save action bar for metadata edit dialogs.
-class VellumEditDialogActions extends StatelessWidget {
-  const VellumEditDialogActions({
-    super.key,
-    required this.onReset,
-    required this.onCancel,
-    required this.onSave,
-  });
-
-  final VoidCallback onReset;
-  final VoidCallback onCancel;
-  final VoidCallback? onSave;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        TextButton.icon(
-          onPressed: onReset,
-          style: TextButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-          ),
-          icon: const Icon(Icons.restore_rounded, size: 17),
-          label: const Text('Reset'),
-        ),
-        const Spacer(),
-        TextButton(
-          onPressed: onCancel,
-          style: TextButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-          ),
-          child: const Text('Cancel'),
-        ),
-        const SizedBox(width: 6),
-        FilledButton(
-          onPressed: onSave,
-          child: const Text('Save'),
-        ),
-      ],
-    );
-  }
-}
+import 'edit_book_info_dialog.dart';
+import 'metadata_edit_widgets.dart';
 
 /// Result returned from [BatchEditBooksDialog].
 class BatchEditDialogResult {
@@ -202,8 +97,9 @@ mixin BookMultiSelectMixin<T extends ConsumerStatefulWidget>
   }
 }
 
-/// Opens the batch edit dialog for [selectedBooks] and applies any confirmed
-/// metadata changes or resets via [LibraryController].
+/// Opens the batch edit dialog for [selectedBooks], or the single-book editor
+/// when there is only one, and applies any confirmed metadata changes or resets
+/// via [LibraryController].
 ///
 /// Returns `true` if changes were saved or reset, `false` if canceled.
 Future<bool> runBatchEditFlow(
@@ -212,6 +108,9 @@ Future<bool> runBatchEditFlow(
   List<Book> selectedBooks,
 ) async {
   if (selectedBooks.isEmpty) return false;
+  if (selectedBooks.length == 1) {
+    return runEditBookInfoFlow(context, ref, selectedBooks.single);
+  }
   final controller = ref.read(libraryControllerProvider);
   final result = await showDialog<BatchEditDialogResult>(
     context: context,
@@ -255,64 +154,70 @@ class BatchEditBooksDialog extends StatefulWidget {
   State<BatchEditBooksDialog> createState() => _BatchEditBooksDialogState();
 }
 
+/// One text field of the batch editor. Only a field that was changed gets
+/// saved, so books keep their own values otherwise.
+class _BatchField {
+  _BatchField(List<Book> books, String? Function(Book) pick) {
+    final values = {for (final b in books) pick(b)?.trim() ?? ''};
+    mixed = values.length > 1;
+    original = mixed ? '' : (values.firstOrNull ?? '');
+    controller = TextEditingController(text: original);
+  }
+
+  late final String original;
+
+  /// The selected books have different values.
+  late final bool mixed;
+  late final TextEditingController controller;
+
+  /// A mixed field starts out blank, so emptying it has to be explicit.
+  bool cleared = false;
+
+  bool get changed {
+    final text = controller.text.trim();
+    return text != original || (mixed && cleared);
+  }
+
+  String? get hint {
+    if (changed) return 'Will be removed';
+    return mixed ? 'Multiple values' : null;
+  }
+
+  void undo() {
+    cleared = false;
+    controller.text = original;
+  }
+}
+
 class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
-  late final TextEditingController _authorController;
-  late final TextEditingController _narratorController;
-  late final TextEditingController _seriesNameController;
-  late final TextEditingController _startIndexController;
+  late final _author = _BatchField(widget.books, (b) => b.author);
+  late final _narrator = _BatchField(widget.books, (b) => b.narrator);
+  late final _series = _BatchField(widget.books, (b) => b.seriesName);
+  final _startIndexController = TextEditingController(text: '1');
 
-  late final bool _mixedAuthor;
-  late final bool _mixedNarrator;
-  late final bool _mixedSeriesName;
-
-  bool _updateAuthor = false;
-  bool _updateNarrator = false;
-  bool _updateSeriesName = false;
-  bool _updateCover = false;
-  String? _coverPath;
+  late final String? _originalCover;
+  late final bool _mixedCovers;
+  late String? _coverPath;
+  bool _coverChanged = false;
 
   bool _autoNumber = false;
-  late List<Book> _orderedBooks;
+  late final List<Book> _orderedBooks = List.of(widget.books);
 
   @override
   void initState() {
     super.initState();
-    _orderedBooks = List<Book>.of(widget.books);
-
-    final sharedAuthor = _sharedValue((b) => b.author);
-    final sharedNarrator = _sharedValue((b) => b.narrator);
-    final sharedSeries = _sharedValue((b) => b.seriesName);
-
-    _mixedAuthor = sharedAuthor == null && _hasAnyNonEmpty((b) => b.author);
-    _mixedNarrator =
-        sharedNarrator == null && _hasAnyNonEmpty((b) => b.narrator);
-    _mixedSeriesName =
-        sharedSeries == null && _hasAnyNonEmpty((b) => b.seriesName);
-
-    _authorController = TextEditingController(text: sharedAuthor ?? '');
-    _narratorController = TextEditingController(text: sharedNarrator ?? '');
-    _seriesNameController = TextEditingController(text: sharedSeries ?? '');
-    _startIndexController = TextEditingController(text: '1');
-    _coverPath = _sharedValue((b) => b.coverPath);
+    final covers = {for (final b in widget.books) b.coverPath ?? ''};
+    _mixedCovers = covers.length > 1;
+    final shared = _mixedCovers ? '' : (covers.firstOrNull ?? '');
+    _originalCover = shared.isEmpty ? null : shared;
+    _coverPath = _originalCover;
   }
-
-  String? _sharedValue(String? Function(Book) pick) {
-    if (widget.books.isEmpty) return null;
-    final first = pick(widget.books.first)?.trim() ?? '';
-    for (final book in widget.books.skip(1)) {
-      if ((pick(book)?.trim() ?? '') != first) return null;
-    }
-    return first.isEmpty ? null : first;
-  }
-
-  bool _hasAnyNonEmpty(String? Function(Book) pick) =>
-      widget.books.any((b) => (pick(b)?.trim().isNotEmpty ?? false));
 
   @override
   void dispose() {
-    _authorController.dispose();
-    _narratorController.dispose();
-    _seriesNameController.dispose();
+    for (final field in [_author, _narrator, _series]) {
+      field.controller.dispose();
+    }
     _startIndexController.dispose();
     super.dispose();
   }
@@ -324,27 +229,23 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
   }
 
   bool get _hasAnyUpdate =>
-      _updateAuthor ||
-      _updateNarrator ||
-      _updateSeriesName ||
-      _updateCover ||
+      _author.changed ||
+      _narrator.changed ||
+      _series.changed ||
+      _coverChanged ||
       _autoNumber;
 
-  void _moveBook(int index, int delta) {
-    final target = index + delta;
-    if (target < 0 || target >= _orderedBooks.length) return;
-    setState(() {
-      final item = _orderedBooks.removeAt(index);
-      _orderedBooks.insert(target, item);
-    });
-  }
+  void _setCover(String? path, {required bool changed}) => setState(() {
+        _coverPath = path;
+        _coverChanged = changed;
+      });
 
   Future<void> _confirmReset() async {
     final count = widget.books.length;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Reset $count ${count == 1 ? 'book' : 'books'}?'),
+        title: Text('Reset $count books?'),
         content: const Text(
           'Custom title, author, narrator, series, and cover edits on the selected books will be replaced with tags from your audio files.',
         ),
@@ -377,74 +278,165 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
 
     Navigator.of(context).pop(
       BatchEditDialogResult(
-        updateAuthor: _updateAuthor,
-        author: _authorController.text,
-        updateNarrator: _updateNarrator,
-        narrator: _narratorController.text,
-        updateSeriesName: _updateSeriesName,
-        seriesName: _seriesNameController.text,
-        updateCover: _updateCover,
+        updateAuthor: _author.changed,
+        author: _author.controller.text,
+        updateNarrator: _narrator.changed,
+        narrator: _narrator.controller.text,
+        updateSeriesName: _series.changed,
+        seriesName: _series.controller.text,
+        updateCover: _coverChanged,
         coverPath: _coverPath,
         seriesIndicesByBookId: indices,
       ),
     );
   }
 
-  InputDecoration _fieldDecoration({
-    required String label,
-    required bool enabled,
-    required bool mixed,
-    required String text,
+  Widget _buildField(
+    String label,
+    _BatchField field, {
+    TextInputAction textInputAction = TextInputAction.next,
   }) {
-    String? hint;
-    if (!enabled && mixed) {
-      hint = 'Mixed — keep existing';
-    } else if (enabled && text.trim().isEmpty) {
-      hint = 'Leave blank to clear';
-    }
-    return InputDecoration(
-      labelText: label,
-      hintText: hint,
-      labelStyle: TextStyle(
-        color: enabled ? VellumPalette.textPrimary : VellumPalette.textSecondary,
+    final hint = field.hint;
+    final (tooltip, icon, action) = field.changed
+        ? ('Undo', Icons.undo_rounded, field.undo)
+        : ('Remove from all books', Icons.close_rounded, () {
+            field.cleared = true;
+          });
+    return TextField(
+      controller: field.controller,
+      textCapitalization: TextCapitalization.words,
+      textInputAction: textInputAction,
+      onChanged: (_) => setState(() => field.cleared = false),
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: hint,
+        floatingLabelBehavior:
+            hint == null ? null : FloatingLabelBehavior.always,
+        suffixIconConstraints:
+            const BoxConstraints.tightFor(width: 38, height: 36),
+        suffixIcon: field.changed || field.mixed
+            ? IconButton(
+                tooltip: tooltip,
+                padding: EdgeInsets.zero,
+                onPressed: () => setState(action),
+                color: VellumPalette.textSecondary,
+                icon: Icon(icon, size: 18),
+              )
+            : null,
       ),
     );
   }
 
-  Widget _buildToggleField({
-    required String label,
-    required TextEditingController controller,
-    required bool enabled,
-    required bool mixed,
-    required ValueChanged<bool> onToggle,
-    TextInputAction textInputAction = TextInputAction.next,
-  }) {
-    return Row(
+  Widget _buildNumbering(Color accent) {
+    const rowHeight = 44.0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Checkbox(
-          value: enabled,
-          onChanged: (v) => onToggle(v ?? false),
-          visualDensity: VisualDensity.compact,
-        ),
-        Expanded(
-          child: TextField(
-            controller: controller,
-            textCapitalization: TextCapitalization.words,
-            textInputAction: textInputAction,
-            decoration: _fieldDecoration(
-              label: label,
-              enabled: enabled,
-              mixed: mixed,
-              text: controller.text,
+        const SizedBox(height: 4),
+        ConstrainedBox(
+          // The half row shows there is more to scroll to.
+          constraints: const BoxConstraints(maxHeight: rowHeight * 4.5),
+          child: Material(
+            color: VellumPalette.bg,
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: VellumPalette.hairline),
             ),
-            onChanged: (_) {
-              if (!enabled) {
-                onToggle(true);
-              } else {
-                setState(() {});
-              }
-            },
+            child: ReorderableListView.builder(
+              shrinkWrap: true,
+              buildDefaultDragHandles: false,
+              itemExtent: rowHeight,
+              itemCount: _orderedBooks.length,
+              onReorderItem: (oldIndex, newIndex) => setState(() {
+                final moved = _orderedBooks.removeAt(oldIndex);
+                _orderedBooks.insert(newIndex, moved);
+              }),
+              itemBuilder: (context, index) {
+                final book = _orderedBooks[index];
+                return Row(
+                  key: ValueKey(book.id),
+                  children: [
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        '${_startNumber + index}',
+                        textAlign: TextAlign.center,
+                        style: vellumTabularStyle.copyWith(
+                          color: accent,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        book.displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          color: VellumPalette.textPrimary,
+                        ),
+                      ),
+                    ),
+                    ReorderableDragStartListener(
+                      index: index,
+                      child: const MouseRegion(
+                        cursor: SystemMouseCursors.grab,
+                        child: SizedBox(
+                          width: 44,
+                          height: rowHeight,
+                          child: Icon(
+                            Icons.drag_handle_rounded,
+                            size: 20,
+                            color: VellumPalette.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
+        ),
+        const SizedBox(height: vellumEditFieldGap),
+        Row(
+          children: [
+            const Text(
+              'Start at',
+              style: TextStyle(
+                color: VellumPalette.textSecondary,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(width: 10),
+            SizedBox(
+              width: 72,
+              child: TextField(
+                controller: _startIndexController,
+                keyboardType: TextInputType.number,
+                textAlign: TextAlign.center,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(3),
+                ],
+                style: vellumTabularStyle.copyWith(
+                  color: VellumPalette.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 11,
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -454,11 +446,12 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
   Widget build(BuildContext context) {
     final count = widget.books.length;
     final accent = Theme.of(context).colorScheme.primary;
-    final onAccent = Theme.of(context).colorScheme.onPrimary;
 
     return AlertDialog(
+      insetPadding: vellumEditDialogInset,
+      contentPadding: vellumEditDialogPadding,
       title: Text(
-        'Edit $count ${count == 1 ? 'Book' : 'Books'}',
+        'Edit $count Books',
         style: vellumDisplayStyle.copyWith(
           fontSize: 21,
           fontWeight: FontWeight.w700,
@@ -467,215 +460,79 @@ class _BatchEditBooksDialogState extends State<BatchEditBooksDialog> {
       content: SizedBox(
         width: 400,
         child: SingleChildScrollView(
+          // Room for the first floating labels.
+          padding: const EdgeInsets.only(top: 6),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Checked fields update all selected books. Unchecked fields keep existing values.',
-                style: TextStyle(
-                  color: VellumPalette.textSecondary,
-                  fontSize: 12.5,
-                ),
+              Row(
+                children: [
+                  VellumCoverTile(
+                    coverPath: _coverPath,
+                    changed: _coverChanged,
+                    mixed: _mixedCovers,
+                    onPick: () async {
+                      final picked = await widget.onPickCover();
+                      if (picked != null && mounted) {
+                        _setCover(picked, changed: true);
+                      }
+                    },
+                    onClear: () => _setCover(null, changed: true),
+                    onUndo: () => _setCover(_originalCover, changed: false),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      children: [
+                        _buildField('Author', _author),
+                        const SizedBox(height: vellumEditFieldGap),
+                        _buildField('Narrator', _narrator),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              _buildToggleField(
-                label: 'Author',
-                controller: _authorController,
-                enabled: _updateAuthor,
-                mixed: _mixedAuthor,
-                onToggle: (v) => setState(() => _updateAuthor = v),
-              ),
-              const SizedBox(height: 10),
-              _buildToggleField(
-                label: 'Narrator',
-                controller: _narratorController,
-                enabled: _updateNarrator,
-                mixed: _mixedNarrator,
-                onToggle: (v) => setState(() => _updateNarrator = v),
-              ),
-              const SizedBox(height: 10),
-              _buildToggleField(
-                label: 'Series',
-                controller: _seriesNameController,
-                enabled: _updateSeriesName,
-                mixed: _mixedSeriesName,
+              const SizedBox(height: vellumEditFieldGap),
+              _buildField(
+                'Series',
+                _series,
                 textInputAction: TextInputAction.done,
-                onToggle: (v) => setState(() => _updateSeriesName = v),
               ),
-              const SizedBox(height: 12),
-              VellumCoverPickerRow(
-                leading: Checkbox(
-                  value: _updateCover,
-                  onChanged: (v) => setState(() => _updateCover = v ?? false),
-                  visualDensity: VisualDensity.compact,
-                ),
-                coverPath: _coverPath,
-                isCleared: _updateCover && _coverPath == null,
-                clearTooltip: 'Clear cover on selected books',
-                onPick: () async {
-                  final picked = await widget.onPickCover();
-                  if (picked != null && mounted) {
-                    setState(() {
-                      _coverPath = picked;
-                      _updateCover = true;
-                    });
-                  }
-                },
-                onClear: () => setState(() {
-                  _coverPath = null;
-                  _updateCover = true;
-                }),
-              ),
-              const SizedBox(height: 6),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                dense: true,
-                title: const Text(
-                  'Auto-number Book #',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text(
-                  'Assign sequential numbers in the order below.',
-                  style: TextStyle(
-                    color: VellumPalette.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
-                value: _autoNumber,
-                onChanged: (v) => setState(() => _autoNumber = v ?? false),
-              ),
-              if (_autoNumber) ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    const Text(
-                      'Start at',
-                      style: TextStyle(
-                        color: VellumPalette.textSecondary,
-                        fontSize: 13,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    SizedBox(
-                      width: 72,
-                      child: TextField(
-                        controller: _startIndexController,
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.digitsOnly,
-                          LengthLimitingTextInputFormatter(3),
-                        ],
-                        style: vellumTabularStyle.copyWith(
-                          color: VellumPalette.textPrimary,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        onChanged: (_) => setState(() {}),
-                        decoration: const InputDecoration(
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 11,
+              const SizedBox(height: 4),
+              MergeSemantics(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () => setState(() => _autoNumber = !_autoNumber),
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 2),
+                      const Expanded(
+                        child: Text(
+                          'Number in order',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: VellumPalette.textPrimary,
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 190),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: VellumPalette.bg,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: VellumPalette.hairline),
-                    ),
-                    child: ReorderableListView.builder(
-                      shrinkWrap: true,
-                      buildDefaultDragHandles: false,
-                      itemCount: _orderedBooks.length,
-                      onReorderItem: (oldIndex, newIndex) {
-                        setState(() {
-                          final moved = _orderedBooks.removeAt(oldIndex);
-                          _orderedBooks.insert(newIndex, moved);
-                        });
-                      },
-                      itemBuilder: (context, index) {
-                        final book = _orderedBooks[index];
-                        final number = _startNumber + index;
-                        return ListTile(
-                          key: ValueKey(book.id),
-                          dense: true,
-                          visualDensity: VisualDensity.compact,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                          ),
-                          leading: Container(
-                            width: 24,
-                            height: 24,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: accent,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Text(
-                              '$number',
-                              style: vellumDisplayTabularStyle.copyWith(
-                                color: onAccent,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                height: 1.0,
-                              ),
-                            ),
-                          ),
-                          title: Text(
-                            book.displayTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13),
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: 'Move up',
-                                iconSize: 18,
-                                visualDensity: VisualDensity.compact,
-                                onPressed: index > 0
-                                    ? () => _moveBook(index, -1)
-                                    : null,
-                                icon: const Icon(Icons.arrow_upward_rounded),
-                              ),
-                              IconButton(
-                                tooltip: 'Move down',
-                                iconSize: 18,
-                                visualDensity: VisualDensity.compact,
-                                onPressed: index < _orderedBooks.length - 1
-                                    ? () => _moveBook(index, 1)
-                                    : null,
-                                icon: const Icon(Icons.arrow_downward_rounded),
-                              ),
-                              ReorderableDragStartListener(
-                                index: index,
-                                child: const Padding(
-                                  padding: EdgeInsets.only(left: 4),
-                                  child: Icon(
-                                    Icons.drag_handle_rounded,
-                                    size: 18,
-                                    color: VellumPalette.textMuted,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
+                      Switch(
+                        value: _autoNumber,
+                        // The default off colors vanish on the dialog.
+                        inactiveThumbColor: VellumPalette.textSecondary,
+                        trackOutlineColor: WidgetStateProperty.resolveWith(
+                          (states) => states.contains(WidgetState.selected)
+                              ? Colors.transparent
+                              : VellumPalette.textMuted,
+                        ),
+                        onChanged: (v) => setState(() => _autoNumber = v),
+                      ),
+                    ],
                   ),
                 ),
-              ],
+              ),
+              if (_autoNumber) _buildNumbering(accent),
             ],
           ),
         ),
