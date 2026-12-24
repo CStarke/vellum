@@ -418,7 +418,7 @@ class GroupListenController extends ChangeNotifier {
           if (gen != _connectGeneration) return;
           final closedChannel = channel;
           _scheduleReconnect();
-          vlog('party', 'Socket closed by relay (${_describeClose(closedChannel)})');
+          vlog('party', 'Connection closed (${_describeClose(closedChannel)})');
         },
       );
 
