@@ -124,6 +124,21 @@ class BookplateBorder extends OutlinedBorder {
   int get hashCode => Object.hash(side, gilt, radius, isSheet);
 }
 
+/// How wide [text] will be drawn in [context], so a row can keep exactly
+/// enough room for it.
+double _textWidth(BuildContext context, String text, TextStyle style) {
+  if (text.isEmpty) return 0;
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: DefaultTextStyle.of(context).style.merge(style)),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    maxLines: 1,
+  )..layout();
+  final width = painter.width.ceilToDouble() + 1;
+  painter.dispose();
+  return width;
+}
+
 /// Small gilt capitals with a rule running on to the edge.
 class GiltHeading extends StatelessWidget {
   const GiltHeading(this.title, {super.key, this.leading, this.note});
@@ -132,54 +147,82 @@ class GiltHeading extends StatelessWidget {
   final Widget? leading;
   final String? note;
 
+  /// The rule always shows at least this much.
+  static const double _minRule = 24;
+
   @override
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
-    return LayoutBuilder(
-      builder: (context, constraints) => Row(
-        children: [
-          if (leading != null) ...[leading!, const SizedBox(width: 8)],
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.75),
-            child: Text(
-              title.toUpperCase(),
-              semanticsLabel: title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: vellumDisplayStyle.copyWith(
-                color: accent,
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.6,
-              ),
-            ),
-          ),
-          if (note != null) ...[
-            const SizedBox(width: 8),
-            Text(
-              note!,
-              style: vellumTabularStyle.copyWith(
-                color: VellumPalette.textSecondary,
-                fontSize: 12,
-              ),
-            ),
-          ],
-          const SizedBox(width: 12),
-          Expanded(
-            child: Container(
-              height: 1,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    accent.withValues(alpha: 0.45),
-                    accent.withValues(alpha: 0),
+    final noteStyle = vellumTabularStyle.copyWith(
+      color: VellumPalette.textSecondary,
+      fontSize: 12,
+    );
+    return Row(
+      children: [
+        if (leading != null) ...[leading!, const SizedBox(width: 8)],
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final noteText = note;
+              final noteRoom = noteText == null
+                  ? 0.0
+                  : 8 + _textWidth(context, noteText, noteStyle);
+              final titleRoom = math.max(
+                0.0,
+                constraints.maxWidth - noteRoom - 12 - _minRule,
+              );
+              return Row(
+                children: [
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: titleRoom),
+                    child: Text(
+                      title.toUpperCase(),
+                      semanticsLabel: title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: vellumDisplayStyle.copyWith(
+                        color: accent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.6,
+                      ),
+                    ),
+                  ),
+                  if (noteText != null) ...[
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: math.max(0.0, constraints.maxWidth - 12),
+                      ),
+                      child: Text(
+                        noteText,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.clip,
+                        style: noteStyle,
+                      ),
+                    ),
                   ],
-                ),
-              ),
-            ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Container(
+                      height: 1,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            accent.withValues(alpha: 0.45),
+                            accent.withValues(alpha: 0),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
@@ -252,44 +295,92 @@ class ContentsLine extends StatelessWidget {
   final String time;
   final bool isCurrent;
 
+  /// The dots always show at least this much, with a little space each side.
+  static const double _minLeader = 18 + 12;
+
   @override
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
-    final timeRoom = MediaQuery.textScalerOf(context).scale(12.5) * 4.6;
+    final timeStyle = vellumTabularStyle.copyWith(
+      color: isCurrent ? accent : VellumPalette.textSecondary,
+      fontSize: 12.5,
+      height: 1.6,
+    );
     return LayoutBuilder(
-      builder: (context, constraints) => Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: math.max(0, constraints.maxWidth - timeRoom - 36),
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final timeRoom = math.min(width, _textWidth(context, time, timeStyle));
+        final timeText = Text(
+          time,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.clip,
+          style: timeStyle,
+        );
+        final titleStyle = TextStyle(
+          color: isCurrent ? accent : VellumPalette.textPrimary,
+          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.normal,
+        );
+        final titleText = Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: titleStyle,
+        );
+        // With big text on a small phone, the time drops under the title
+        // rather than squeezing it into a sliver.
+        final besideRoom = width - timeRoom - _minLeader;
+        final timeIsLarge = timeRoom > width * 0.25;
+        if (time.isNotEmpty &&
+            (besideRoom < width * 0.5 ||
+                (timeIsLarge &&
+                    _textWidth(context, title, titleStyle) > besideRoom))) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              titleText,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  const Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(0, 0, 6, 5),
+                      child: DotLeader(),
+                    ),
+                  ),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: timeRoom),
+                    child: timeText,
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
+        // On a very tight row the dots give way before the time does.
+        final leader = math.min(_minLeader, width - timeRoom);
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: math.max(0.0, width - timeRoom - leader),
+              ),
+              child: titleText,
             ),
-            child: Text(
-              title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: isCurrent ? accent : VellumPalette.textPrimary,
-                fontWeight: isCurrent ? FontWeight.w600 : FontWeight.normal,
+            const Expanded(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(6, 0, 6, 5),
+                child: DotLeader(),
               ),
             ),
-          ),
-          const Expanded(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(6, 0, 6, 5),
-              child: DotLeader(),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: timeRoom),
+              child: timeText,
             ),
-          ),
-          Text(
-            time,
-            style: vellumTabularStyle.copyWith(
-              color: isCurrent ? accent : VellumPalette.textSecondary,
-              fontSize: 12.5,
-              height: 1.6,
-            ),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 }
