@@ -43,10 +43,15 @@ class SleepTimerState {
 class SleepTimerController {
   SleepTimerController({
     required this.onExpire,
+    this.onChapterEnd,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
   final Future<void> Function() onExpire;
+
+  /// Used instead of [onExpire] when an end-of-chapter timer runs out, with
+  /// the index of the chapter that comes next.
+  final Future<void> Function(int nextChapterIndex)? onChapterEnd;
   final DateTime Function() _now;
 
   final StreamController<SleepTimerState> _controller =
@@ -54,7 +59,14 @@ class SleepTimerController {
   SleepTimerState _state = const SleepTimerState.off();
   DateTime? _endsAt;
   Timer? _tickTimer;
+
+  /// Pauses right before the armed chapter ends, so none of the next one is
+  /// heard. Rescheduled on every position update while playing.
+  Timer? _chapterStopTimer;
   bool _disposed = false;
+
+  /// How early to stop, to allow for the pause itself taking a moment.
+  static const chapterStopLead = Duration(milliseconds: 120);
 
   SleepTimerState get currentState => _state;
   Stream<SleepTimerState> get stream => _controller.stream;
@@ -99,6 +111,7 @@ class SleepTimerController {
     required int chapterIndex,
   }) {
     if (_disposed) return;
+    _cancelChapterStop();
     _tickTimer?.cancel();
     _tickTimer = null;
     _endsAt = null;
@@ -117,6 +130,7 @@ class SleepTimerController {
     required int chapterIndex,
   }) {
     if (_state.mode != SleepTimerMode.endOfChapter) return;
+    _cancelChapterStop();
     _setState(
       SleepTimerState(
         mode: SleepTimerMode.endOfChapter,
@@ -124,6 +138,39 @@ class SleepTimerController {
         armedChapterIndex: chapterIndex,
       ),
     );
+  }
+
+  /// Called with each position update. [untilChapterEnd] is real time, so
+  /// already divided by the playback speed.
+  void onChapterProgress({
+    required String? bookId,
+    required int chapterIndex,
+    required Duration untilChapterEnd,
+    required bool playing,
+  }) {
+    if (_disposed ||
+        !playing ||
+        _state.mode != SleepTimerMode.endOfChapter ||
+        bookId != _state.armedBookId ||
+        chapterIndex != _state.armedChapterIndex ||
+        untilChapterEnd > const Duration(seconds: 2)) {
+      _cancelChapterStop();
+      return;
+    }
+    _chapterStopTimer?.cancel();
+    final wait = untilChapterEnd - chapterStopLead;
+    _chapterStopTimer = Timer(
+      wait.isNegative ? Duration.zero : wait,
+      () => _expireAtChapter(chapterIndex + 1),
+    );
+  }
+
+  /// Playback paused or stopped before the chapter ended.
+  void onPlaybackHeld() => _cancelChapterStop();
+
+  void _cancelChapterStop() {
+    _chapterStopTimer?.cancel();
+    _chapterStopTimer = null;
   }
 
   /// Triggers expiration if playback advances past the armed chapter naturally.
@@ -134,7 +181,7 @@ class SleepTimerController {
     if (_state.mode != SleepTimerMode.endOfChapter) return;
     if (bookId == _state.armedBookId &&
         newChapterIndex > (_state.armedChapterIndex ?? -1)) {
-      _triggerExpire();
+      _expireAtChapter(newChapterIndex);
     }
   }
 
@@ -145,6 +192,7 @@ class SleepTimerController {
   }
 
   void cancel() {
+    _cancelChapterStop();
     _tickTimer?.cancel();
     _tickTimer = null;
     _endsAt = null;
@@ -169,6 +217,15 @@ class SleepTimerController {
     );
   }
 
+  void _expireAtChapter(int nextChapterIndex) {
+    final handler = onChapterEnd;
+    if (handler == null) return _triggerExpire();
+    cancel();
+    unawaited(handler(nextChapterIndex).catchError((Object e, StackTrace _) {
+      vlog('sleep', 'Sleep timer expiry action failed', e);
+    }));
+  }
+
   void _triggerExpire() {
     cancel();
     unawaited(onExpire().catchError((Object e, StackTrace _) {
@@ -185,6 +242,7 @@ class SleepTimerController {
 
   Future<void> dispose() async {
     _disposed = true;
+    _cancelChapterStop();
     _tickTimer?.cancel();
     _tickTimer = null;
     await _controller.close();

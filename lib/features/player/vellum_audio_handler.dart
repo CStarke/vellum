@@ -262,7 +262,10 @@ class VellumAudioHandler extends BaseAudioHandler {
   String? _publishedQueueSignature;
   SleepTimerController? _sleepTimerController;
   SleepTimerController get _sleepTimer => _sleepTimerController ??=
-      SleepTimerController(onExpire: _onSleepTimerExpired);
+      SleepTimerController(
+        onExpire: _onSleepTimerExpired,
+        onChapterEnd: _onSleepTimerChapterEnd,
+      );
 
   SleepTimerState get currentSleepTimer => _sleepTimer.currentState;
   Stream<SleepTimerState> get sleepTimerStream => _sleepTimer.stream;
@@ -277,6 +280,28 @@ class VellumAudioHandler extends BaseAudioHandler {
       );
 
   void cancelSleepTimer() => _sleepTimer.cancel();
+
+  /// Pauses, then waits at the very start of the next chapter, so pressing
+  /// play begins it cleanly instead of replaying the end of the last one.
+  Future<void> _onSleepTimerChapterEnd(int nextChapterIndex) async {
+    if (!_player.playing) return;
+    // In a party, the room decides where everyone is when you come back.
+    if (_inListeningParty) return _onSleepTimerExpired();
+    final bookId = _currentBook?.book.id;
+    await pause();
+    await _enqueue(() async {
+      final timeline = _timeline;
+      if (_disposed ||
+          _player.playing ||
+          timeline == null ||
+          _currentBook?.book.id != bookId ||
+          nextChapterIndex >= timeline.chapters.length) {
+        return;
+      }
+      _smartRewind.markExplicitSeek();
+      await _seekToTargetLocked(timeline.fromChapter(nextChapterIndex));
+    });
+  }
 
   Future<void> _onSleepTimerExpired() async {
     if (!_player.playing) return;
@@ -500,6 +525,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     _stateSub = _player.playerStateStream.listen(
       (playerState) {
         if (!_sourceReady || _disposed) return;
+        if (!playerState.playing) _sleepTimer.onPlaybackHeld();
         if (playerState.processingState == ProcessingState.completed) {
           _wasPlaying = false;
           _smartRewind.reset();
@@ -1395,6 +1421,7 @@ class VellumAudioHandler extends BaseAudioHandler {
     final globalMs = timeline.toGlobalMs(chIdx, posInChapter);
 
     final playing = _player.playing;
+    _watchForChapterEnd(timeline, chIdx, fileMs, playing);
     if (_snapshot.book?.book.id == _currentBook?.book.id &&
         _snapshot.currentChapterIndex == chIdx &&
         _snapshot.positionInChapterMs == posInChapter &&
@@ -1422,6 +1449,40 @@ class VellumAudioHandler extends BaseAudioHandler {
     if (playing && now - _lastPersistedAtMs >= _persistIntervalMs) {
       _enqueueDetached(() => _persistCurrentSpotLocked());
     }
+  }
+
+  /// Lets an end-of-chapter sleep timer stop just before the boundary rather
+  /// than after the next chapter has started.
+  void _watchForChapterEnd(
+    BookTimeline timeline,
+    int chIdx,
+    int fileMs,
+    bool playing,
+  ) {
+    if (_sleepTimer.currentState.mode != SleepTimerMode.endOfChapter) return;
+    // The last chapter ends with the book, which stops on its own.
+    final isLast = chIdx >= timeline.chapters.length - 1;
+    final fileDurationMs = _player.duration?.inMilliseconds;
+    final int? endFileMs;
+    if (timeline.isSingleFile) {
+      endFileMs = isLast ? null : timeline.chapters[chIdx + 1].startOffsetMs;
+    } else {
+      // The file's real length; the stored one may be an estimate.
+      endFileMs = isLast
+          ? null
+          : (fileDurationMs != null && fileDurationMs > 0
+              ? fileDurationMs
+              : timeline.chapters[chIdx].durationMs);
+    }
+    final speed = _currentSpeed > 0 ? _currentSpeed : 1.0;
+    _sleepTimer.onChapterProgress(
+      bookId: _currentBook?.book.id,
+      chapterIndex: chIdx,
+      untilChapterEnd: endFileMs == null
+          ? const Duration(days: 1)
+          : Duration(milliseconds: ((endFileMs - fileMs) / speed).round()),
+      playing: playing,
+    );
   }
 
   void _handleChapterIndexChanged(int? idx) {
