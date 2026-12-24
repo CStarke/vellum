@@ -502,9 +502,9 @@ class _StampedCode extends StatelessWidget {
   Widget build(BuildContext context) {
     final line = ink.withValues(alpha: 0.8);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 12),
       child: Transform.rotate(
-        angle: -0.025,
+        angle: -0.068,
         // Ink that didn't take evenly.
         child: ShaderMask(
           blendMode: BlendMode.modulate,
